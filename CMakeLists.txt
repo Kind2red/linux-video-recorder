@@ -10,7 +10,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavformat libavcodec libavutil)
 
-add_executable(video_info src/main.cpp)
+add_executable(video_info src/video_info.cpp)
 target_link_libraries(video_info PRIVATE PkgConfig::FFMPEG)
 target_compile_options(video_info PRIVATE -Wall -Wextra -Wpedantic)
 
