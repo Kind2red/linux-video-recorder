@@ -13,3 +13,7 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
 add_executable(video_info src/main.cpp)
 target_link_libraries(video_info PRIVATE PkgConfig::FFMPEG)
 target_compile_options(video_info PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(video_copy src/video_copy.cpp)
+target_link_libraries(video_copy PRIVATE PkgConfig::FFMPEG)
+target_compile_options(video_copy PRIVATE -Wall -Wextra -Wpedantic)
