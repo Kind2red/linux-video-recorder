@@ -27,3 +27,7 @@ target_compile_options(video_record PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(video_segment src/video_segment.cpp)
 target_link_libraries(video_segment PRIVATE PkgConfig::FFMPEG)
 target_compile_options(video_segment PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(video_history src/video_history.cpp)
+target_link_libraries(video_history PRIVATE PkgConfig::FFMPEG)
+target_compile_options(video_history PRIVATE -Wall -Wextra -Wpedantic)

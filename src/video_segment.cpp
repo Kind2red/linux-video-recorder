@@ -1,4 +1,4 @@
-#include "media_support.hpp"
+#include "recording_index.hpp"
 #include <iomanip>
 #include <sstream>
 
@@ -11,9 +11,11 @@ class SegmentFile {
     vector<int> mapping_;
     int64_t origin_us_;
     size_t packets_ = 0;
+    string started_utc_;
+    RecordingIndex& index_;
 public:
-    SegmentFile(AVFormatContext* input, int video, const fs::path& path, int64_t origin)
-        : destination_(path), mapping_(input->nb_streams, -1), origin_us_(origin)
+    SegmentFile(AVFormatContext* input, int video, const fs::path& path, int64_t origin, const string& started, RecordingIndex& index)
+        : destination_(path), mapping_(input->nb_streams, -1), origin_us_(origin), started_utc_(started), index_(index)
     {
         AVFormatContext* raw = nullptr;
         const int result = avformat_alloc_output_context2(&raw, nullptr, "mp4", nullptr);
@@ -66,7 +68,22 @@ public:
         if (!packets_) throw runtime_error("Empty segment");
         check(av_write_trailer(output_.get()), "Finish segment");
         check(avio_closep(&output_->pb), "Close segment");
+        // 关闭后重新读取本段容器时长，索引记录真实媒体时长，而非目标分段秒数。
+        AVFormatContext* raw = nullptr;
+        check(avformat_open_input(&raw, pending_->path(), nullptr, nullptr), "Inspect finished segment");
+        unique_ptr<AVFormatContext, InputCloser> recorded(raw);
+        check(avformat_find_stream_info(recorded.get(), nullptr), "Inspect segment duration");
+        const int64_t duration = recorded->duration;
+        if (duration == AV_NOPTS_VALUE || duration <= 0) throw runtime_error("Unknown segment duration");
+        recorded.reset();
+        const auto bytes = fs::file_size(pending_->path());
         pending_->publish(destination_);
+        // 文件已保存后才入表；索引失败时保留视频，并让程序明确报错。
+        try {
+            index_.add({destination_.filename().string(), started_utc_, duration, bytes, packets_});
+        } catch (const exception& error) {
+            throw runtime_error("Video saved but index update failed: " + destination_.string() + ": " + error.what());
+        }
         cout << "Saved: " << destination_.string() << " (" << packets_ << " packets)" << endl;
     }
 };
@@ -116,6 +133,7 @@ int main(int argc, char* argv[])
         if (!fs::create_directory(directory)) throw runtime_error("Cannot create output directory");
         unique_ptr<AVPacket, PacketCloser> packet(av_packet_alloc());
         if (!packet) throw runtime_error("Cannot allocate packet");
+        RecordingIndex recording_index(directory);
         unique_ptr<SegmentFile> segment;
         size_t number = 0;
         int64_t start_us = 0;
@@ -151,9 +169,16 @@ int main(int argc, char* argv[])
                 if (key && (!segment || now_us - start_us >= interval)) {
                     if (segment) { segment->finish(); segment.reset(); }
                     ostringstream name;
-                    name << "record_" << setw(4) << setfill('0') << ++number << ".mp4";
+                    // 记录本机接收到新段首个关键帧的UTC时间，不冒充摄像头拍摄时间。
+                    const string started = utc_now();
+                    string stamp;
+                    for (const char ch : started) {
+                        if (ch >= '0' && ch <= '9') stamp += ch;
+                        else if (ch == 'T') stamp += '_';
+                    }
+                    name << stamp << '_' << setw(4) << setfill('0') << ++number << ".mp4";
                     start_us = now_us;
-                    segment = make_unique<SegmentFile>(input.get(), video, directory / name.str(), start_us);
+                    segment = make_unique<SegmentFile>(input.get(), video, directory / name.str(), start_us, started, recording_index);
                 }
             }
             if (segment) segment->write(input.get(), packet.get());

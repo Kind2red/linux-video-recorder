@@ -2,6 +2,8 @@
 import functools
 import http.server
 import resource
+import csv
+import re
 import signal
 import subprocess
 import sys
@@ -16,10 +18,10 @@ BINARY = ROOT / "build/video_segment"
 
 
 def validate(folder):
-    segments = sorted(folder.glob("record_*.mp4"))
+    segments = sorted(folder.glob("*.mp4"))
     assert segments
     for number, path in enumerate(segments, 1):
-        assert path.name == f"record_{number:04d}.mp4"
+        assert re.fullmatch(r"[0-9]{8}_[0-9]{6}_" + f"{number:04d}" + r"\.mp4", path.name)
         data = inspect(path)
         video = next(s for s in data["streams"] if s["codec_type"] == "video")
         packets = [p for p in data["packets"] if p["stream_index"] == video["index"]]
@@ -29,7 +31,19 @@ def validate(folder):
             times = [int(p["dts"]) for p in data["packets"] if p["stream_index"] == stream["index"]]
             assert times == sorted(times), path
         ffmpeg("-xerror", "-i", path, "-f", "null", "-")
+    with (folder / "index.tsv").open() as file:
+        rows = list(csv.DictReader(file, delimiter="\t"))
+    assert [row["file"] for row in rows] == [p.name for p in segments]
+    for row, path in zip(rows, segments):
+        assert int(row["bytes"]) == path.stat().st_size
+        assert abs(int(row["duration_us"]) / 1000000 - float(inspect(path)["format"]["duration"])) < 0.001
+        assert int(row["packets"]) > 0
     assert not list(folder.glob("*.part-*"))
+    history = run(ROOT / "build/video_history", folder)
+    queried = list(csv.DictReader(history.stdout.splitlines(), delimiter="\t"))
+    assert len(queried) == len(segments)
+    assert all(row["status"] == "available" for row in queried)
+    assert {Path(row["path"]).name for row in queried} == {p.name for p in segments}
     return segments
 
 
@@ -89,7 +103,7 @@ def main():
         threading.Thread(target=live.serve_forever, daemon=True).start()
         live_url = f"http://127.0.0.1:{live.server_port}/live.ts"
         try:
-            for mode in ("timer", "signal"):
+            for mode in ("timer", "signal", "index_failure"):
                 output = folder / mode
                 proc = subprocess.Popen([str(BINARY), live_url, str(output),
                                          "5" if mode == "timer" else "30", "2"],
@@ -97,13 +111,30 @@ def main():
                 try:
                     if mode == "signal":
                         deadline = time.monotonic() + 18
-                        while len(list(output.glob("record_*.mp4"))) < 1:
+                        while len(list(output.glob("*.mp4"))) < 1:
                             assert proc.poll() is None, "Early exit"
                             assert time.monotonic() < deadline, "No segment published"
                             time.sleep(0.1)
                         time.sleep(0.6)
                         proc.send_signal(signal.SIGINT)
+                    if mode == "index_failure":
+                        deadline = time.monotonic() + 15
+                        while not output.is_dir():
+                            assert proc.poll() is None
+                            assert time.monotonic() < deadline
+                            time.sleep(0.01)
+                        # 用目录占住索引文件名，强制原子替换失败。
+                        (output / "index.tsv").mkdir()
                     stdout, stderr = proc.communicate(timeout=20)
+                    if mode == "index_failure":
+                        assert proc.returncode != 0
+                        assert "Video saved but index update failed" in stderr, stderr
+                        saved = list(output.glob("*.mp4"))
+                        assert saved
+                        for path in saved: ffmpeg("-xerror", "-i", path, "-f", "null", "-")
+                        assert not list(output.glob("*.part-*"))
+                        print("PASS index update failure reports saved video and cleans temporary files")
+                        continue
                     assert proc.returncode == 0, stderr
                     pieces = validate(output)
                     assert len(pieces) >= 2
