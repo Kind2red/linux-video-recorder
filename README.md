@@ -77,10 +77,12 @@ cmake --build build
 本机验证（不需要摄像头）：
 
 ```bash
+# 先准备索引位于文件头的HTTP测试素材（已存在则复用）
+ffmpeg -v error -n -i samples/test.mp4 -c copy -movflags +faststart samples/test-http.mp4
 # 终端一，从项目目录提供一个HTTP媒体地址
 python3 -m http.server 8000 --bind 127.0.0.1 --directory samples
 # 终端二
-./build/video_record http://127.0.0.1:8000/test.mp4 samples/http-record.mp4 30
+./build/video_record http://127.0.0.1:8000/test-http.mp4 samples/http-record.mp4 30
 ffmpeg -v error -xerror -i samples/http-record.mp4 -f null -
 ```
 
@@ -93,3 +95,8 @@ python3 tests/test_network.py
 
 已通过本机HTTP文件、持续HTTP MPEG-TS、定时停止、SIGINT停止、阻塞超时测试；RTSP/HTTPS接入路径已实现，尚未进行真实摄像头/HTTPS服务联调。
 中断机制参考：[FFmpeg AVIOInterruptCB官方说明](https://ffmpeg.org/doxygen/trunk/structAVIOInterruptCB.html)。
+
+
+## 问题排查记录
+
+见 [Bug 排查与修复记录](docs/BUG_LOG.md)。后续修复继续追加到该文件，记录现象、原因、处理和验证结果。
