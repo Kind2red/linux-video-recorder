@@ -1,6 +1,6 @@
 # Linux C++网络视频录像与回放服务
 
-当前阶段：视频信息读取与本地媒体不转码保存。已新增网络输入、定时停止和信号停止；尚未实现断线重连、分段保存或回放服务。
+当前阶段：视频信息读取与本地媒体不转码保存。已新增网络输入、定时停止和信号停止；已支持独立的分段录像程序；尚未实现断线重连或回放服务。
 
 ## 当前功能
 
@@ -100,3 +100,63 @@ python3 tests/test_network.py
 ## 问题排查记录
 
 见 [Bug 排查与修复记录](docs/BUG_LOG.md)。后续修复继续追加到该文件，记录现象、原因、处理和验证结果。
+
+
+## 分段录像 video_segment
+
+用于持续视频流：每到目标时长，等待下一个首选视频关键帧，关闭上一段，再把该关键帧写入新段。不会调用外部ffmpeg完成录像；C++程序直接使用libavformat读写。以下Python演示仅负责生成测试输入。
+
+### 实时体验
+
+终端一（先启动，保持运行；需要FFmpeg带libx264编码器）：
+
+```bash
+cd /home/asus/Projects/video-recorder
+python3 tools/serve_test_stream.py
+```
+
+终端二：
+
+```bash
+cd /home/asus/Projects/video-recorder
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+./build/video_segment http://127.0.0.1:8001/live.ts samples/segments-demo 20 5
+```
+
+参数依次为URL、新输出目录、总录像秒数、每段目标秒数。输出目录由程序创建，父目录必须存在；每次运行换一个目录名。视频探测可能先花几秒，总时长从进入读包阶段开始计时。
+
+```text
+samples/segments-demo/
+  record_0001.mp4
+  record_0002.mp4
+  record_0003.mp4
+  ...
+```
+
+每完成一段立即打印Saved，当前段先写临时文件。按Ctrl+C会收尾并保存当前段；普通错误只清理未完成段，已经发布的完整段保留。强制杀进程或掉电仍可能残留临时文件。
+
+### 源码位置
+
+- `src/video_segment.cpp`：独立入口，关键帧分段、公共时间起点和逐段收尾。
+- `src/media_support.hpp`：从原程序提取的共享资源管理、临时文件、超时与信号处理。
+- `src/video_copy.cpp`：原本地复制和单文件网络保存入口，命令不变。
+- `tools/serve_test_stream.py`：实时生成测试画面及声音的HTTP服务，默认8001端口，不影响8000静态服务。
+
+### 边界与限制
+
+- 当前输出固定MP4，只保留首选的一条视频流及全部音频，跳过其他视频、字幕和附件；编码需被MP4支持。
+- 分段使用视频解码时间戳（缺失时用展示时间戳），总时长使用实际经过时间。有限文件会读完即停，文件分段仍按媒体时间划分。
+- 只在关键帧切换，时长可能超过设定值；源流需提供可独立解码的关键帧（例如闭合GOP/IDR）。仅有关键帧标志不能保证任意开放GOP编码都可独立播放。
+- 等首个关键帧时丢弃之前的包；跨流交错导致早于新段起点的音频晚到时会丢弃这些包，边界不承诺音频无缝。
+- 各流减去共同时间起点，保持相对时间；不支持缺失时间戳、时间戳倒退、流动态变化、自动重连或磁盘空间自动清理。
+- 本机实时HTTP、H.264闭合GOP含B帧及AAC已测试；RTSP摄像头和HTTPS仍待真实联调。
+
+### 验证
+
+```bash
+python3 tests/test_segments.py
+```
+
+覆盖编号、2秒目标分段、关键帧开头、独立解码、音视频流、单调DTS、视频包哈希保留、拒绝旧目录、参数错误、写盘失败清理，以及实时输入的定时/SIGINT收尾。
+关键帧切分原则参考[FFmpeg分段文档](https://ffmpeg.org/ffmpeg-formats.html#segment_002c-stream_005fsegment_002c-ssegment)；此项目自行管理每段文件，没有使用FFmpeg segment muxer。

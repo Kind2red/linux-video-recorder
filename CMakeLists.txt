@@ -23,3 +23,7 @@ add_executable(video_record src/video_copy.cpp)
 target_compile_definitions(video_record PRIVATE NETWORK_RECORDER)
 target_link_libraries(video_record PRIVATE PkgConfig::FFMPEG)
 target_compile_options(video_record PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(video_segment src/video_segment.cpp)
+target_link_libraries(video_segment PRIVATE PkgConfig::FFMPEG)
+target_compile_options(video_segment PRIVATE -Wall -Wextra -Wpedantic)
