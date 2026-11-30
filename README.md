@@ -199,3 +199,47 @@ python3 tests/test_segments.py
 ```
 
 测试覆盖查询时间边界、排序、跨目录查询、缺失文件、损坏索引，及真实分段媒体与索引的时长/大小一致性、定时与信号停止入表、索引更新失败时保留完整视频。
+
+
+## 浏览器录像回放 video_serve
+
+C++ HTTP服务提供历史列表和已保存MP4的播放/下载。当前是历史录像回放，不是/live.ts直播预览；只展示有index.tsv的完整录像，旧的无索引文件不会自动出现。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+# 默认仅在WSL本机监听，端口8080
+./build/video_serve samples
+```
+
+在同一个网络环境访问`http://127.0.0.1:8080/`。如果Windows无法连接WSL本机端口，停止上面的服务，改为：
+
+```bash
+./build/video_serve samples 8080 0.0.0.0
+# 另开WSL终端查询实际IP
+hostname -I
+```
+
+Windows浏览器使用`http://<上面查到的WSL-IP>:8080/`，例如本次验证地址为`http://172.31.235.77:8080/`。WSL重启后IP可能改变。0.0.0.0是监听地址，不是浏览器访问地址；服务终端必须保持运行。此模式用于本机开发联调，服务没有登录认证，不用于公网部署。
+
+页面提供录像列表、UTC开始时间筛选、播放按钮和下载入口。新录像完成后点“查询 / 刷新”。浏览器需支持源编码；已验证H.264/AAC录像，其他编码可下载后由系统播放器打开。视频不会为适配浏览器而自动转码。
+
+### HTTP接口
+
+- `GET /`：回放页面。
+- `GET /api/recordings`：JSON录像列表，包含时间、时长、大小、可用状态及播放URL。
+- `GET /api/recordings?from=2026-11-30T00:00:00Z&to=2026-11-30T23:59:59Z`：按录像开始时间筛选，两端包含。
+- `GET /media/<URL编码的相对文件路径>`：只允许访问索引中的MP4。
+- 媒体支持HEAD和单区间Range，例如`Range: bytes=0-1023`返回206；越界/不支持的多区间请求返回416。播放器可以读取文件尾索引、按需跳转。
+
+### 实现与验证
+
+`src/video_serve.cpp`负责Linux socket、请求解析、目录查询及分块发送；`src/playback_page.hpp`提供简单页面。固定4个工作线程、最多32个排队连接，读写设有超时；Ctrl+C停止服务。仅实现此项目需要的GET/HEAD和单区间Range，不是通用HTTP服务器。
+
+```bash
+python3 tests/test_playback.py
+```
+
+验证页面与JSON、UTC筛选、Unicode路径、文件缺失、完整文件与字节区间内容、后缀区间、HEAD、416、并发请求、索引刷新、非法路径以及真实FFmpeg网络读取/跳转。另已在Windows Edge打开实际5段录像，验证点击播放、画面时间前进、跳到第3秒及无媒体错误。
+
+范围请求语义参考[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-range-requests)。

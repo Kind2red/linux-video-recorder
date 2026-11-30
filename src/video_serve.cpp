@@ -1,0 +1,357 @@
+#include "recording_index.hpp"
+#include "playback_page.hpp"
+#include <algorithm>
+#include <cstring>
+#include <cctype>
+#include <array>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
+// Linux文件描述符也用RAII：正常返回、异常、客户端断开都会关闭。
+struct Descriptor {
+    int value;
+    explicit Descriptor(int fd) : value(fd) {}
+    ~Descriptor() { if (value >= 0) close(value); }
+    Descriptor(const Descriptor&) = delete;
+    Descriptor& operator=(const Descriptor&) = delete;
+};
+
+bool send_all(int socket, const string& data)
+{
+    size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t count = send(socket, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        sent += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+string json_string(const string& value)
+{
+    string out = "\"";
+    const char* hex = "0123456789abcdef";
+    for (unsigned char ch : value) {
+        if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+        else if (ch < 32) { out += "\\u00"; out += hex[ch >> 4]; out += hex[ch & 15]; }
+        else out += ch;
+    }
+    return out + '"';
+}
+
+string url_encode(const string& value)
+{
+    string out;
+    const char* hex = "0123456789ABCDEF";
+    for (unsigned char ch : value) {
+        if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') out += ch;
+        else { out += '%'; out += hex[ch >> 4]; out += hex[ch & 15]; }
+    }
+    return out;
+}
+
+string url_decode(const string& value)
+{
+    string out;
+    auto hex = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < value.size(); ++i) {
+        char ch = value[i];
+        if (ch == '%') {
+            if (i + 2 >= value.size() || hex(value[i + 1]) < 0 || hex(value[i + 2]) < 0)
+                throw runtime_error("Invalid URL encoding");
+            ch = static_cast<char>(hex(value[i + 1]) * 16 + hex(value[i + 2]));
+            i += 2;
+        }
+        if (static_cast<unsigned char>(ch) < 32 || ch == 127) throw runtime_error("Control character in URL");
+        out += ch;
+    }
+    return out;
+}
+
+// 逐个比较路径分量，不能用字符串前缀判断（/video2不属于/video）。
+bool contained(const fs::path& root, const fs::path& path)
+{
+    auto item = path.begin();
+    for (const auto& part : root) {
+        if (item == path.end() || *item++ != part) return false;
+    }
+    return true;
+}
+
+struct Movie { RecordingEntry entry; fs::path path; string relative; bool available; };
+vector<Movie> catalog(const fs::path& root)
+{
+    vector<Movie> movies;
+    for (const auto& file : fs::recursive_directory_iterator(root)) {
+        if (file.path().filename() != "index.tsv" || !file.is_regular_file()) continue;
+        if (!contained(root, fs::canonical(file.path()))) continue;
+        for (const auto& row : read_index(file.path())) {
+            const fs::path path = fs::weakly_canonical(file.path().parent_path() / row.file);
+            // 不把目录外的符号链接目标发布为可下载文件。
+            if (!contained(root, path) || path.extension() != ".mp4") continue;
+            movies.push_back({row, path, path.lexically_relative(root).generic_string(), fs::is_regular_file(path)});
+        }
+    }
+    sort(movies.begin(), movies.end(), [](const Movie& a, const Movie& b) {
+        return a.entry.started_utc == b.entry.started_utc ? a.relative < b.relative
+                                                        : a.entry.started_utc < b.entry.started_utc;
+    });
+    return movies;
+}
+
+string headers(int code, const string& reason, const string& type, uint64_t size, const string& extra = "")
+{
+    return "HTTP/1.1 " + to_string(code) + ' ' + reason + "\r\nContent-Type: " + type +
+        "\r\nContent-Length: " + to_string(size) + "\r\nConnection: close\r\n" +
+        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n" + extra + "\r\n";
+}
+
+void reply(int socket, int code, const string& reason, const string& body, bool head,
+           const string& type = "application/json; charset=utf-8", const string& extra = "")
+{
+    if (send_all(socket, headers(code, reason, type, body.size(), extra)) && !head) send_all(socket, body);
+}
+
+uint64_t integer(const string& value)
+{
+    if (value.empty() || value.find_first_not_of("0123456789") != string::npos)
+        throw runtime_error("Invalid integer");
+    return stoull(value);
+}
+
+void serve(int client, const fs::path& root)
+{
+    const timeval timeout{3, 0};
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    bool head = false;
+    try {
+        string request;
+        array<char, 4096> buffer{};
+        const auto deadline = chrono::steady_clock::now() + chrono::seconds(5);
+        while (request.find("\r\n\r\n") == string::npos) {
+            if (request.size() >= 16384 || chrono::steady_clock::now() > deadline)
+                throw runtime_error("Request headers too large or slow");
+            const ssize_t count = recv(client, buffer.data(), buffer.size(), 0);
+            if (count <= 0) return;
+            request.append(buffer.data(), static_cast<size_t>(count));
+        }
+        istringstream lines(request);
+        string method, target, version, line;
+        getline(lines, line);
+        istringstream first(line);
+        first >> method >> target >> version;
+        head = method == "HEAD";
+        if (version != "HTTP/1.1" && version != "HTTP/1.0") throw runtime_error("Invalid HTTP version");
+        if (method != "GET" && !head) {
+            reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: GET, HEAD\r\n");
+            return;
+        }
+        map<string, string> fields;
+        while (getline(lines, line) && line != "\r") {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t colon = line.find(':');
+            if (colon == string::npos) throw runtime_error("Invalid HTTP header");
+            string key = line.substr(0, colon), value = line.substr(colon + 1);
+            transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return tolower(ch); });
+            const size_t start = value.find_first_not_of(" \t");
+            value = start == string::npos ? "" : value.substr(start);
+            const size_t end = value.find_last_not_of(" \t");
+            if (end != string::npos) value.resize(end + 1);
+            if (!fields.emplace(key, value).second) throw runtime_error("Duplicate HTTP header");
+        }
+        const size_t query = target.find('?');
+        const string route = target.substr(0, query);
+        if (route == "/") {
+            reply(client, 200, "OK", playback_page, head, "text/html; charset=utf-8");
+            return;
+        }
+        if (route == "/api/recordings") {
+            map<string, string> filters;
+            if (query != string::npos) {
+                istringstream pairs(target.substr(query + 1));
+                string pair;
+                while (getline(pairs, pair, '&')) {
+                    if (pair.empty()) continue;
+                    const size_t equal = pair.find('=');
+                    if (equal == string::npos) throw runtime_error("Invalid query option");
+                    const string key = url_decode(pair.substr(0, equal));
+                    const string value = url_decode(pair.substr(equal + 1));
+                    if ((key != "from" && key != "to") || !filters.emplace(key, value).second)
+                        throw runtime_error("Unknown or duplicate query option");
+                    validate_utc(value);
+                }
+            }
+            if (filters.count("from") && filters.count("to") && filters["from"] > filters["to"])
+                throw runtime_error("from is after to");
+            string json = "[";
+            for (const auto& movie : catalog(root)) {
+                const auto& row = movie.entry;
+                if ((filters.count("from") && row.started_utc < filters["from"]) ||
+                    (filters.count("to") && row.started_utc > filters["to"])) continue;
+                if (json.size() > 1) json += ',';
+                json += "{\"file\":" + json_string(row.file) + ",\"started_utc\":" + json_string(row.started_utc) +
+                    ",\"duration_us\":" + to_string(row.duration_us) + ",\"bytes\":" + to_string(row.bytes) +
+                    ",\"available\":" + (movie.available ? "true" : "false") +
+                    ",\"url\":" + json_string("/media/" + url_encode(movie.relative)) + "}";
+            }
+            reply(client, 200, "OK", json + ']', head);
+            return;
+        }
+        if (route.rfind("/media/", 0) != 0) { reply(client, 404, "Not Found", "{}", head); return; }
+        const string relative = url_decode(route.substr(7));
+        const auto movies = catalog(root);
+        const auto found = find_if(movies.begin(), movies.end(), [&](const Movie& movie) {
+            return movie.relative == relative && movie.available;
+        });
+        if (found == movies.end()) { reply(client, 404, "Not Found", "{}", head); return; }
+        Descriptor file(open(found->path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        struct stat info{};
+        if (file.value < 0 || fstat(file.value, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) {
+            reply(client, 404, "Not Found", "{}", head); return;
+        }
+        const uint64_t size = static_cast<uint64_t>(info.st_size);
+        uint64_t begin = 0, end = size - 1;
+        const bool partial = !head && fields.count("range");
+        if (partial) {
+            try {
+                const string& range = fields.at("range");
+                if (range.rfind("bytes=", 0) != 0 || range.find(',') != string::npos) throw runtime_error("Unsupported range");
+                const string bytes = range.substr(6);
+                const size_t dash = bytes.find('-');
+                if (dash == string::npos) throw runtime_error("Invalid range");
+                if (dash == 0) {
+                    const uint64_t suffix = integer(bytes.substr(1));
+                    if (!suffix) throw runtime_error("Invalid suffix");
+                    begin = suffix >= size ? 0 : size - suffix;
+                } else {
+                    begin = integer(bytes.substr(0, dash));
+                    if (dash + 1 < bytes.size()) end = min(integer(bytes.substr(dash + 1)), size - 1);
+                    if (begin >= size || begin > end) throw runtime_error("Unsatisfiable range");
+                }
+            } catch (const exception&) {
+                reply(client, 416, "Range Not Satisfiable", "{}", head, "application/json",
+                      "Content-Range: bytes */" + to_string(size) + "\r\n");
+                return;
+            }
+        }
+        string extra = "Accept-Ranges: bytes\r\n";
+        if (partial) extra += "Content-Range: bytes " + to_string(begin) + '-' + to_string(end) + '/' + to_string(size) + "\r\n";
+        if (!send_all(client, headers(partial ? 206 : 200, partial ? "Partial Content" : "OK",
+                                     "video/mp4", end - begin + 1, extra)) || head) return;
+        // 小块pread，不把整段视频读入内存。Range让播放器能先取文件尾索引，再拖动播放。
+        uint64_t offset = begin;
+        while (offset <= end && !stop_requested) {
+            const size_t wanted = static_cast<size_t>(min<uint64_t>(buffer.size(), end - offset + 1));
+            const ssize_t count = pread(file.value, buffer.data(), wanted, static_cast<off_t>(offset));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0 || !send_all(client, string(buffer.data(), static_cast<size_t>(count)))) return;
+            offset += static_cast<uint64_t>(count);
+        }
+    } catch (const exception& error) {
+        reply(client, 400, "Bad Request", "{\"error\":" + json_string(error.what()) + "}", head);
+    }
+}
+
+// 固定4个工作线程，避免每个连接无限创建线程；排队连接最多32个。
+class Workers {
+    mutex mutex_;
+    condition_variable ready_;
+    deque<int> queue_;
+    bool stopping_ = false;
+    vector<thread> threads_;
+public:
+    explicit Workers(const fs::path& root)
+    {
+        for (int i = 0; i < 4; ++i) threads_.emplace_back([this, root] {
+            while (true) {
+                int fd;
+                {
+                    unique_lock<mutex> lock(mutex_);
+                    ready_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                    if (stopping_) return;
+                    fd = queue_.front(); queue_.pop_front();
+                }
+                Descriptor client(fd);
+                serve(client.value, root);
+            }
+        });
+    }
+    bool add(int fd)
+    {
+        lock_guard<mutex> lock(mutex_);
+        if (queue_.size() >= 32) return false;
+        queue_.push_back(fd); ready_.notify_one(); return true;
+    }
+    ~Workers()
+    {
+        {
+            lock_guard<mutex> lock(mutex_);
+            stopping_ = true;
+            for (int fd : queue_) close(fd);
+            queue_.clear();
+        }
+        ready_.notify_all();
+        for (auto& worker : threads_) worker.join();
+    }
+};
+
+int main(int argc, char* argv[])
+{
+    if (argc < 2 || argc > 4) {
+        cerr << "Usage: video_serve <recording_root> [port=8080] [bind=127.0.0.1]\n";
+        return 1;
+    }
+    try {
+        const fs::path root = fs::canonical(argv[1]);
+        if (!fs::is_directory(root)) throw runtime_error("Recording root must be a directory");
+        const uint64_t port = argc >= 3 ? integer(argv[2]) : 8080;
+        if (port > 65535) throw runtime_error("Invalid port");
+        const string bind_address = argc >= 4 ? argv[3] : "127.0.0.1";
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(static_cast<uint16_t>(port));
+        if (inet_pton(AF_INET, bind_address.c_str(), &address.sin_addr) != 1) throw runtime_error("Invalid IPv4 bind address");
+        Descriptor listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (listener.value < 0) throw runtime_error("Cannot create socket");
+        const int enabled = 1;
+        setsockopt(listener.value, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+        if (bind(listener.value, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 || listen(listener.value, 32) < 0)
+            throw runtime_error(string("Cannot listen: ") + strerror(errno));
+        socklen_t length = sizeof(address);
+        if (getsockname(listener.value, reinterpret_cast<sockaddr*>(&address), &length) < 0) throw runtime_error("Cannot inspect listener");
+        signal(SIGINT, request_stop);
+        signal(SIGTERM, request_stop);
+        Workers workers(root);
+        cout << "Playback server: http://" << bind_address << ':' << ntohs(address.sin_port) << "/\n" << flush;
+        while (!stop_requested) {
+            pollfd event{listener.value, POLLIN, 0};
+            const int result = poll(&event, 1, 200);
+            if (result < 0 && errno == EINTR) continue;
+            if (result < 0) throw runtime_error("Listener poll failed");
+            if (!(event.revents & POLLIN)) continue;
+            const int client = accept4(listener.value, nullptr, nullptr, SOCK_CLOEXEC);
+            if (client < 0) continue;
+            if (!workers.add(client)) close(client);
+        }
+        return 0;
+    } catch (const exception& error) {
+        cerr << "Playback server failed: " << error.what() << '\n';
+        return 1;
+    }
+}

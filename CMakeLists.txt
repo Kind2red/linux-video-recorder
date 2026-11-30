@@ -31,3 +31,8 @@ target_compile_options(video_segment PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(video_history src/video_history.cpp)
 target_link_libraries(video_history PRIVATE PkgConfig::FFMPEG)
 target_compile_options(video_history PRIVATE -Wall -Wextra -Wpedantic)
+
+find_package(Threads REQUIRED)
+add_executable(video_serve src/video_serve.cpp)
+target_link_libraries(video_serve PRIVATE PkgConfig::FFMPEG Threads::Threads)
+target_compile_options(video_serve PRIVATE -Wall -Wextra -Wpedantic)
