@@ -1,6 +1,6 @@
 # Linux C++网络视频录像与回放服务
 
-当前阶段：视频信息读取与本地媒体不转码保存。尚未实现网络接入、录像控制、分段保存或回放服务。
+当前阶段：视频信息读取与本地媒体不转码保存。已新增网络输入、定时停止和信号停止；尚未实现断线重连、分段保存或回放服务。
 
 ## 当前功能
 
@@ -53,3 +53,43 @@ python3 tests/test_remux.py
 
 参考FFmpeg官方重新封装示例：https://ffmpeg.org/doxygen/trunk/remuxing_8c-example.html
 源码中文注释解释资源管理、流映射、数据包所有权及时间戳转换。
+
+
+## 网络录像（video_record）
+
+场景：从摄像头或视频服务提供的网络地址读取编码后的音视频，保存为本地文件，不进行转码。
+`video_copy`继续只处理本地文件；两个程序共用`src/video_copy.cpp`的封装代码，由CMake编译定义区分。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+./build/video_record 'rtsp://摄像头地址/视频流' samples/record.mp4 30
+```
+
+- 参数：网络URL、尚不存在的输出路径、录像秒数（大于0，最多86400）。
+- 接入RTSP（TCP传输）和HTTP/HTTPS；具体编码必须受输出容器支持。
+- 秒数是流信息探测完成后、读包阶段的实际时间上限，不保证输出媒体时长精确等于这个值。
+- 有限HTTP文件可能提前读完。打开、探测和每次读包各有10秒等待上限，由FFmpeg中断回调检查。
+- Ctrl+C或SIGTERM请求正常停止，有数据时写文件尾再发布文件；尚无数据、连接失败或读写错误则报错并清理临时文件。
+- 不覆盖旧文件；强制杀进程或掉电仍可能留下临时文件。
+- 当前没有断线重连、分段、时间戳修复、后台服务或硬件驱动功能。
+
+本机验证（不需要摄像头）：
+
+```bash
+# 终端一，从项目目录提供一个HTTP媒体地址
+python3 -m http.server 8000 --bind 127.0.0.1 --directory samples
+# 终端二
+./build/video_record http://127.0.0.1:8000/test.mp4 samples/http-record.mp4 30
+ffmpeg -v error -xerror -i samples/http-record.mp4 -f null -
+```
+
+这个演示会尽快读取有限文件，不会强制等待30秒。持续视频流和异常情形由以下测试覆盖：
+
+```bash
+python3 tests/test_remux.py
+python3 tests/test_network.py
+```
+
+已通过本机HTTP文件、持续HTTP MPEG-TS、定时停止、SIGINT停止、阻塞超时测试；RTSP/HTTPS接入路径已实现，尚未进行真实摄像头/HTTPS服务联调。
+中断机制参考：[FFmpeg AVIOInterruptCB官方说明](https://ffmpeg.org/doxygen/trunk/structAVIOInterruptCB.html)。

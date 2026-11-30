@@ -1,4 +1,7 @@
 #include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -84,26 +87,77 @@ private:
     string path_;
 };
 
+// 网络版和本地版共用逐包封装实现，避免维护两份相同代码。
+#ifdef NETWORK_RECORDER
+constexpr bool network_mode = true;
+#else
+constexpr bool network_mode = false;
+#endif
+volatile sig_atomic_t stop_requested = 0;
+void request_stop(int) { stop_requested = 1; }
+struct ReadControl {
+    using Clock = chrono::steady_clock;
+    Clock::time_point operation_deadline;
+    Clock::time_point recording_deadline = Clock::time_point::max();
+    bool timed_out = false;
+    bool duration_reached = false;
+    void begin_operation() { operation_deadline = Clock::now() + chrono::seconds(10); }
+    static int interrupt(void* opaque) {
+        auto& control = *static_cast<ReadControl*>(opaque);
+        // 信号处理器只设置标志；收尾工作在main中完成。
+        if (stop_requested) return 1;
+        const auto now = Clock::now();
+        if (now >= control.recording_deadline) { control.duration_reached = true; return 1; }
+        if (now >= control.operation_deadline) { control.timed_out = true; return 1; }
+        return 0;
+    }
+};
+
 int main(int argc, char* argv[])
 {
-    if (argc != 3) {
-        cerr << "Usage: video_copy <input_file> <output_file>\n";
+    if (argc != (network_mode ? 4 : 3)) {
+        cerr << (network_mode ? "Usage: video_record <rtsp/http/https_url> <output_file> <seconds>\n" : "Usage: video_copy <input_file> <output_file>\n");
         return 1;
     }
 
     try {
-        // 1. 检查本地文件路径。本阶段不接入RTSP，不覆盖已有文件。
+        // 1. 本地版检查输入文件，网络版稍后检查URL。两者都拒绝覆盖。
         const fs::path source(argv[1]);
         const fs::path destination(argv[2]);
-        if (!fs::is_regular_file(source))
+        if (!network_mode && !fs::is_regular_file(source))
             throw runtime_error("Input must be an existing local regular file");
         if (fs::exists(fs::symlink_status(destination)))
             throw runtime_error("Output already exists; refusing to overwrite");
 
         // 2. 打开输入并分析流信息。unique_ptr保证异常或return时释放资源。
-        AVFormatContext* raw_input = nullptr;
-        check(avformat_open_input(&raw_input, argv[1], nullptr, nullptr), "Open input");
+        double seconds = 0;
+        ReadControl control;
+        if (network_mode) {
+            const string url(argv[1]);
+            if (url.rfind("rtsp://", 0) != 0 && url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
+                throw runtime_error("Expected rtsp://, http:// or https:// URL");
+            size_t consumed = 0;
+            seconds = stod(argv[3], &consumed);
+            if (consumed != string(argv[3]).size() || !isfinite(seconds) || seconds <= 0 || seconds > 86400)
+                throw runtime_error("Seconds must be in (0, 86400]");
+            signal(SIGINT, request_stop);
+            signal(SIGTERM, request_stop);
+        }
+        // control比input活得久。打开、探测、每次读包的阻塞等待上限为10秒。
+        AVFormatContext* raw_input = avformat_alloc_context();
+        if (!raw_input) throw runtime_error("Cannot allocate input context");
+        if (network_mode) {
+            control.begin_operation();
+            raw_input->interrupt_callback = {ReadControl::interrupt, &control};
+        }
+        AVDictionary* options = nullptr;
+        if (network_mode && string(argv[1]).rfind("rtsp://", 0) == 0)
+            av_dict_set(&options, "rtsp_transport", "tcp", 0);
+        const int opened = avformat_open_input(&raw_input, argv[1], nullptr, &options);
+        av_dict_free(&options);
         unique_ptr<AVFormatContext, InputCloser> input(raw_input);
+        check(opened, "Open input");
+        if (network_mode) control.begin_operation();
         check(avformat_find_stream_info(input.get(), nullptr), "Read stream information");
         bool has_video = false;
         for (unsigned i = 0; i < input->nb_streams; ++i)
@@ -154,9 +208,29 @@ int main(int argc, char* argv[])
 
         // 6. 逐包读取、转换时间单位并写入，不把整段媒体装进内存。
         // AVPacket装的是编码后的数据，不等于一张已解码图像。
+        if (network_mode) {
+            // 从读包阶段开始计算实际时间；有限HTTP文件可能提前读完。
+            control.recording_deadline = ReadControl::Clock::now() +
+                chrono::duration_cast<ReadControl::Clock::duration>(chrono::duration<double>(seconds));
+        }
+        bool stopped = false;
         while (true) {
+            if (network_mode) {
+                control.begin_operation();
+                if (ReadControl::interrupt(&control)) {
+                    stopped = stop_requested || control.duration_reached;
+                    if (stopped) break;
+                    throw runtime_error("Network read timed out");
+                }
+            }
             const int result = av_read_frame(input.get(), packet.get());
             // 只有EOF算正常读完，其他负数必须作为读取错误处理。
+            if (network_mode && (stop_requested || control.duration_reached)) {
+                av_packet_unref(packet.get());
+                stopped = true;
+                break;
+            }
+            if (network_mode && control.timed_out) throw runtime_error("Network read timed out");
             if (result == AVERROR_EOF) break;
             check(result, "Read input packet");
             const int index = packet->stream_index;
@@ -178,7 +252,7 @@ int main(int argc, char* argv[])
             ++packet_count;
         }
 
-        if (input->pb) check(input->pb->error, "Read input");
+        if (input->pb && !stopped) check(input->pb->error, "Read input");
         if (packet_count == 0) throw runtime_error("Input contained no audio/video packets");
         // 7. 写文件尾和索引、关闭文件；全部成功后发布最终名字。
         // MP4等容器未正常收尾时，可能无法播放，因此这里也要检查返回值。

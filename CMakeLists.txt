@@ -17,3 +17,9 @@ target_compile_options(video_info PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(video_copy src/video_copy.cpp)
 target_link_libraries(video_copy PRIVATE PkgConfig::FFMPEG)
 target_compile_options(video_copy PRIVATE -Wall -Wextra -Wpedantic)
+
+# 网络版复用封装代码，启用URL、超时与停止控制。
+add_executable(video_record src/video_copy.cpp)
+target_compile_definitions(video_record PRIVATE NETWORK_RECORDER)
+target_link_libraries(video_record PRIVATE PkgConfig::FFMPEG)
+target_compile_options(video_record PRIVATE -Wall -Wextra -Wpedantic)
