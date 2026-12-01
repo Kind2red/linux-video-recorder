@@ -270,6 +270,9 @@ void serve(int client, const fs::path& root, RecorderController& recorder, Stora
                 ",\"active\":" + (value.active ? "true" : "false") + ",\"state\":" + json_string(value.state) +
                 ",\"directory\":" + json_string(value.directory) + ",\"exit_code\":" + to_string(value.exit_code) + ",\"stop_reason\":" + json_string(value.stop_reason) + "}";
         };
+        if (route == "/api/source" && (method == "GET" || head)) {
+            reply(client, 200, "OK", "{\"url\":" + json_string(recorder.source()) + "}", head); return;
+        }
         if (route == "/api/storage/policy" && (method == "GET" || head)) {
             reply(client, 200, "OK", guard.json(), head); return;
         }
@@ -277,7 +280,7 @@ void serve(int client, const fs::path& root, RecorderController& recorder, Stora
             reply(client, 200, "OK", recorder_json(), head); return;
         }
         if (route == "/api/recorder/start" || route == "/api/recorder/stop" || route == "/api/recordings/delete" ||
-            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch" || route == "/api/storage/policy") {
+            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch" || route == "/api/storage/policy" || route == "/api/source" || route == "/api/source/test") {
             if (method != "POST") {
                 reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: POST\r\n"); return;
             }
@@ -299,6 +302,20 @@ void serve(int client, const fs::path& root, RecorderController& recorder, Stora
                 body.append(buffer.data(), static_cast<size_t>(count));
             }
             if (body.size() != length) throw runtime_error("Unexpected control body bytes");
+            if (route == "/api/source" || route == "/api/source/test") {
+                if (fields["content-type"] != "application/x-www-form-urlencoded" || body.rfind("url=", 0) != 0 || body.find('&') != string::npos)
+                    throw runtime_error("Expected a single url parameter");
+                const string source = url_decode(body.substr(4));
+                if (route == "/api/source") {
+                    recorder.save_source(source);
+                    reply(client, 200, "OK", "{\"saved\":true}", false);
+                } else {
+                    const auto result = recorder.probe(source);
+                    reply(client, 200, "OK", "{\"codec\":" + json_string(result.codec) + ",\"width\":" + to_string(result.width) +
+                          ",\"height\":" + to_string(result.height) + "}", false);
+                }
+                return;
+            }
             if (route == "/api/storage/policy") {
                 if (fields["content-type"] != "application/x-www-form-urlencoded") throw runtime_error("Policy requires form-urlencoded body");
                 map<string, string> parameters;

@@ -28,6 +28,7 @@ struct RecorderStatus {
 class RecorderController {
     fs::path root_, binary_;
     string source_;
+    bool probing_ = false;
     mutex mutex_;
     condition_variable finished_;
     thread monitor_;
@@ -72,12 +73,91 @@ public:
     RecorderController(fs::path root, fs::path binary, string source)
         : root_(move(root)), binary_(move(binary)), source_(move(source))
     {
+        // 显式命令行地址优先；未传--source时读取网页上次保存的来源。
+        if (source_.empty()) {
+            const auto path = root_ / ".camera-source";
+            if (fs::exists(fs::symlink_status(path))) {
+                if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) > 2048)
+                    throw runtime_error("Invalid saved camera source");
+                ifstream input(path); getline(input, source_);
+                if (!input || input.peek() != EOF) throw runtime_error("Invalid saved camera source");
+            }
+        }
+        if (!source_.empty()) validate_source(source_);
         status_.enabled = !source_.empty();
-        if (!status_.enabled) return;
-        if (source_.rfind("http://", 0) != 0 && source_.rfind("https://", 0) != 0 && source_.rfind("rtsp://", 0) != 0)
-            throw runtime_error("Recorder source must be an HTTP/HTTPS/RTSP URL");
+    }
+
+    static void validate_source(const string& source)
+    {
+        size_t begin = source.rfind("https://", 0) == 0 ? 8 :
+                       (source.rfind("http://", 0) == 0 || source.rfind("rtsp://", 0) == 0) ? 7 : 0;
+        if (!begin || source.size() > 2048) throw runtime_error("Use an HTTP/HTTPS/RTSP URL (maximum 2048 bytes)");
+        const string authority = source.substr(begin, source.find_first_of("/?#", begin) - begin);
+        if (authority.empty() || authority.back() == '@') throw runtime_error("Camera URL requires a host");
+        for (unsigned char ch : source)
+            if (ch <= 32 || ch == 127 || ch == '\\') throw runtime_error("Camera URL contains invalid characters");
+    }
+
+    string source()
+    {
+        lock_guard<mutex> lock(mutex_);
+        return source_;
+    }
+
+    void save_source(const string& source)
+    {
+        validate_source(source);
+        lock_guard<mutex> lock(mutex_);
+        if (status_.active || probing_) throw RecorderConflict("Stop recording or wait for connection test before switching source");
         if (!fs::is_regular_file(binary_) || access(binary_.c_str(), X_OK) < 0)
-            throw runtime_error("Cannot execute sibling video_segment; build it first");
+            throw runtime_error("Build video_segment before configuring recording");
+        const auto destination = root_ / ".camera-source";
+        PendingFile temporary(destination);
+        // 摄像头URL可能含密码，只允许当前用户读写保存文件。
+        ofstream output(temporary.path(), ios::binary | ios::trunc);
+        output.exceptions(ios::badbit | ios::failbit);
+        output << source << '\n'; output.close();
+        fs::rename(temporary.path(), destination);
+        source_ = source;
+        status_.enabled = true;
+    }
+
+    struct ProbeResult { string codec; int width; int height; };
+    ProbeResult probe(const string& source)
+    {
+        validate_source(source);
+        {
+            lock_guard<mutex> lock(mutex_);
+            if (status_.active || probing_) throw RecorderConflict("Stop recording or wait for the current connection test");
+            probing_ = true;
+        }
+        // 不持有互斥锁等待网络；状态查询仍能响应，同时禁止开始或切换来源。
+        struct Reset { RecorderController& owner; ~Reset() { lock_guard<mutex> lock(owner.mutex_); owner.probing_ = false; } } reset{*this};
+        struct Deadline {
+            chrono::steady_clock::time_point end = chrono::steady_clock::now() + chrono::seconds(8);
+            static int interrupt(void* opaque) {
+                return stop_requested || chrono::steady_clock::now() >= static_cast<Deadline*>(opaque)->end;
+            }
+        } deadline;
+        AVFormatContext* raw = avformat_alloc_context();
+        if (!raw) throw runtime_error("Cannot allocate probe input");
+        raw->interrupt_callback = {Deadline::interrupt, &deadline};
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,rtsp,rtp,udp,crypto", 0);
+        av_dict_set(&options, "rw_timeout", "8000000", 0);
+        av_dict_set(&options, "probesize", "2000000", 0);
+        av_dict_set(&options, "analyzeduration", "3000000", 0);
+        if (source.rfind("rtsp://", 0) == 0) av_dict_set(&options, "rtsp_transport", "tcp", 0);
+        const int opened = avformat_open_input(&raw, source.c_str(), nullptr, &options);
+        av_dict_free(&options);
+        unique_ptr<AVFormatContext, InputCloser> input(raw);
+        check(opened, "Cannot connect to camera");
+        check(avformat_find_stream_info(input.get(), nullptr), "Cannot read camera stream information");
+        const int index = av_find_best_stream(input.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        check(index, "No usable video stream");
+        const auto* codec = input->streams[index]->codecpar;
+        if (codec->width <= 0 || codec->height <= 0) throw runtime_error("Video resolution unavailable");
+        return {avcodec_get_name(codec->codec_id), codec->width, codec->height};
     }
 
     RecorderStatus status()
@@ -91,6 +171,9 @@ public:
         lock_guard<mutex> lock(mutex_);
         if (!status_.enabled) throw RecorderConflict("Recorder control disabled; start server with --source URL");
         if (pid_ > 0) throw RecorderConflict("A recording is already active");
+        if (probing_) throw RecorderConflict("Wait for the camera connection test");
+        if (!fs::is_regular_file(binary_) || access(binary_.c_str(), X_OK) < 0)
+            throw runtime_error("Cannot execute video_segment; build it first");
         if (monitor_.joinable()) monitor_.join();
         string stamp;
         for (char ch : utc_now()) if (isalnum(static_cast<unsigned char>(ch))) stamp += ch;

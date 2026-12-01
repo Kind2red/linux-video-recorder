@@ -27,6 +27,11 @@ button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}field
 <button id="save-storage-policy">保存策略</button></form>
 <p id="policy-message" role="status">默认达到限制只停止录像，不自动删除。</p>
 <p>容量含视频和正在写入的临时文件；最低可用空间为WSL文件系统数值。每秒检查，仅保护本服务启动的录像。</p></fieldset>
+<fieldset><legend>摄像头来源</legend>
+<form id="source-form"><label>视频地址 <input id="source-url" type="password" autocomplete="off" maxlength="2048" style="width:min(90%,700px)" placeholder="http://… 或 rtsp://…" required></label>
+<button id="test-source" type="button">测试连接</button><button id="save-source">保存来源</button></form>
+<label><input id="show-source" type="checkbox" style="width:auto">显示地址（可能包含密码）</label>
+<p id="source-message" role="status">读取来源配置…</p><p>停止录像后才能测试或切换。测试会短暂连接设备，保存后下次录像生效；输入设备或桥接服务需保持运行。</p></fieldset>
 <fieldset><legend>录像控制</legend><p id="control-status" role="status">正在连接服务…</p>
 <form id="recorder-form"><label>总时长（秒）<input id="total-seconds" type="number" min="1" max="86400" value="60" required></label>
 <label>每段（秒）<input id="segment-seconds" type="number" min="1" max="86400" value="5" required></label>
@@ -215,14 +220,39 @@ let actionBusy=false, previousActive=false, ticks=0,controlError="";
 const controlStatus=document.querySelector('#control-status'),controlMessage=document.querySelector('#control-message');
 const startButton=document.querySelector('#start-recording'),stopButton=document.querySelector('#stop-recording');
 const labels={idle:'未开始',starting:'正在连接视频源',recording:'录像中',reconnecting:'断线，正在重连',stopping:'正在停止并保存',stopped:'已停止',error:'录像异常退出',storage_stopped:'存储保护已停止录像'};
+let sourceBusy=false;
+async function loadSource(){
+  try{const response=await fetch('/api/source');const data=await response.json();if(!response.ok)throw Error(data.error||'读取失败');
+    document.getElementById('source-url').value=data.url;
+    document.getElementById('source-message').textContent=data.url?'当前来源已加载；修改后请保存。':'尚未配置来源，请填写地址。';
+  }catch(error){document.getElementById('source-message').textContent=error.message;}
+}
+async function sourceAction(test){
+  if(sourceBusy)return;
+  const input=document.getElementById('source-url');if(!input.reportValidity())return;
+  sourceBusy=true;document.getElementById('source-message').textContent=test?'正在测试连接，请等待…':'正在保存…';
+  for(const id of ['source-url','test-source','save-source'])document.getElementById(id).disabled=true;
+  startButton.disabled=true;
+  try{
+    const response=await fetch(test?'/api/source/test':'/api/source',{method:'POST',headers:{'X-Recorder-Control':'1','Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({url:input.value}).toString()});
+    const data=await response.json();if(!response.ok)throw Error(data.error||'操作失败');
+    document.getElementById('source-message').textContent=test?`连接成功：${data.codec}，${data.width} × ${data.height}。尚未保存修改。`:'来源已保存，下次录像使用此地址。';
+  }catch(error){document.getElementById('source-message').textContent='操作失败：'+error.message;}
+  finally{sourceBusy=false;await pollStatus();}
+}
+document.getElementById('source-form').onsubmit=event=>{event.preventDefault();sourceAction(false);};
+document.getElementById('test-source').onclick=()=>sourceAction(true);
+document.getElementById('show-source').onchange=event=>document.getElementById('source-url').type=event.target.checked?'text':'password';
+loadSource();
 async function pollStatus(){
   try{
     const response=await fetch('/api/recorder/status');if(!response.ok)throw Error('状态查询失败');
     const data=await response.json();
     controlStatus.textContent=data.enabled?(labels[data.state]||data.state):'此服务尚未启用录像控制';
-    startButton.disabled=actionBusy||!data.enabled||data.active;
+    startButton.disabled=actionBusy||sourceBusy||!data.enabled||data.active;
     stopButton.disabled=actionBusy||!data.active||data.state==='stopping';
-    if(!data.enabled)controlMessage.textContent='请在启动回放服务时用 --source 配置视频输入地址。';
+    for(const id of ['source-url','test-source','save-source'])document.getElementById(id).disabled=data.active||sourceBusy;
+    if(!data.enabled)controlMessage.textContent='请先在摄像头来源面板保存视频地址。';
     else if(data.state==='error')controlMessage.textContent='录像进程退出码：'+data.exit_code+'。请检查输入服务、剩余空间或输出目录；可以重新开始。';
     else if(data.stop_reason)controlMessage.textContent=data.stop_reason;
     else if(data.directory)controlMessage.textContent='录像目录：'+data.directory;
