@@ -243,3 +243,56 @@ python3 tests/test_playback.py
 验证页面与JSON、UTC筛选、Unicode路径、文件缺失、完整文件与字节区间内容、后缀区间、HEAD、416、并发请求、索引刷新、非法路径以及真实FFmpeg网络读取/跳转。另已在Windows Edge打开实际5段录像，验证点击播放、画面时间前进、跳到第3秒及无媒体错误。
 
 范围请求语义参考[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-range-requests)。
+
+
+## 笔记本内置摄像头输入
+
+`tools/serve_windows_camera.py`在Windows使用FFmpeg DirectShow采集摄像头，编码为H.264/MPEG-TS后通过HTTP提供给WSL程序。Linux端仍使用原来的video_segment、索引和回放逻辑。这是Windows现成驱动上的应用采集桥接，不是自行编写摄像头驱动或Linux V4L2采集。
+
+### 启动
+
+先关闭Windows相机、视频会议等可能占用摄像头的应用。在 **Windows PowerShell**（不是WSL终端）运行：
+
+```powershell
+python "\\wsl.localhost\Ubuntu\home\asus\Projects\video-recorder\tools\serve_windows_camera.py" --list-devices
+python "\\wsl.localhost\Ubuntu\home\asus\Projects\video-recorder\tools\serve_windows_camera.py" --device "USB2.0 HD UVC WebCam"
+```
+
+脚本会显示实际输入URL，例如`http://172.31.224.1:18002/camera.ts`。这是Windows的WSL虚拟网卡地址，和浏览器回放时使用的WSL地址不同；重启后可能变化，使用本次启动打印的地址。
+
+然后在 **WSL终端** 运行（URL换成上面打印的实际值，录像目录必须尚不存在）：
+
+```bash
+cd /home/asus/Projects/video-recorder
+./build/video_segment http://172.31.224.1:18002/camera.ts samples/camera-demo 20 5
+./build/video_history samples/camera-demo
+```
+
+在VS Code展开samples/camera-demo播放，或通过video_serve回放页刷新后播放。`/camera.ts`是供录像程序读取的输入地址，不是摄像头网页直播播放器。
+
+### 设备与依赖
+
+- 需要Windows Python 3.11+和带DirectShow、libx264的Windows版FFmpeg。WSL里的Linux ffmpeg不能直接代替。
+- 本机已准备`.tools/ffmpeg.exe`，不提交GitHub。脚本优先使用`--ffmpeg`、FFMPEG_BINARY或PATH，最后查找项目内便携文件。
+- 从GitHub重新克隆时，需自行准备Windows FFmpeg，可使用[FFmpeg官网列出的Windows构建](https://ffmpeg.org/download.html#build-windows)，放到`.tools/ffmpeg.exe`，或传`--ffmpeg C:\path\ffmpeg.exe`。
+- 当工具在WSL共享路径时，脚本将exe缓存到Windows临时目录后运行，避免直接使用共享路径执行采集工具。
+- 默认自动选择Windows的WSL虚拟网卡；可用`--bind`、`--port`覆盖。默认18002，避开本机Windows保留的7995—8094端口范围；不修改系统端口保留或防火墙。
+- `--list-options --device "设备名"`查看支持的采集参数；可选`--size 640x480 --fps 30`，必须是设备支持的组合。未指定时让设备使用默认模式。
+
+### 行为与验证
+
+只有客户端请求/camera.ts才开启采集。默认不录音，同时仅允许一个视频采集客户端；第二个返回409。录像端结束或断开后自动停止编码进程并释放摄像头。启动不能产出画面时返回503，Windows终端打印具体错误；检查设备是否被其他应用占用、隐私权限和采集参数。按Ctrl+C停止输入服务。
+
+```powershell
+# 无摄像头模拟模式，不开启真实摄像头
+python "\\wsl.localhost\Ubuntu\home\asus\Projects\video-recorder\tools\serve_windows_camera.py" --test-source
+```
+
+```bash
+# 无硬件自动测试
+python3 tests/test_camera_bridge.py
+```
+
+Windows和WSL的模拟测试覆盖MPEG-TS数据、单客户端限制、断开清理、重新连接及启动失败503。真实摄像头已验证：2026-11-30首次短时采集并分段；2026-12-01使用最终启动入口再次采集，生成3段可解码MP4，历史索引可查询。因关键帧间隔和输入缓冲，分段媒体时长不必精确等于目标值，停止时可能产生很短的最后一段。
+
+测试录像位于本机samples/camera-demo-20261201，未上传GitHub。设备采集参数参考[FFmpeg DirectShow文档](https://ffmpeg.org/ffmpeg-devices.html#dshow)。
