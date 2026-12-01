@@ -8,7 +8,7 @@ video{background:#111;width:100%;max-height:480px;border-radius:10px}header,p{ma
 table{width:100%;border-collapse:collapse;background:white}th,td{text-align:left;padding:12px;border-bottom:1px solid #ddd}
 button,input{font:inherit;padding:8px;margin:4px}button{cursor:pointer}#message{color:#454f61}
 fieldset{border:1px solid #ccd4df;border-radius:10px;margin:20px 0;background:white;padding:16px}
-.delete-button{color:#a62222}td:first-child{max-width:260px;overflow-wrap:anywhere}
+.delete-button{color:#a62222}td:nth-child(2){max-width:260px;overflow-wrap:anywhere}
 button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}fieldset input{width:90px}
 .storage{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:20px 0}
 .storage article{background:white;padding:16px;border:1px solid #ccd4df;border-radius:10px}
@@ -30,10 +30,25 @@ button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}field
 <form id="filters"><label>开始时间 <input id="from" type="datetime-local" step="1"></label>
 <label>结束时间 <input id="to" type="datetime-local" step="1"></label><button>查询 / 刷新</button></form>
 <h2>录像管理</h2><p>删除会永久移除所选录像，无法撤销。正在写入的临时文件不列在这里。</p><p id="management-message" role="status"></p>
-<p id="message" role="status"></p><table><thead><tr><th>文件名</th><th>开始时间 UTC</th><th>时长</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<div id="batch-toolbar"><label><input type="checkbox" id="select-all">全选当前列表</label>
+<button id="download-selected" disabled>打包下载所选</button><button id="delete-selected" class="delete-button" disabled>删除所选</button>
+<span id="selected-summary">已选 0 项</span></div><p>每批最多100项；打包下载最多1 GiB，保留原目录结构。</p>
+<p id="message" role="status"></p><table><thead><tr><th>选择</th><th>文件名</th><th>开始时间 UTC</th><th>时长</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
 <script>
 const player=document.querySelector('#player'), message=document.querySelector('#message');
-let storageBusy=false;
+let storageBusy=false,bulkBusy=false;
+const selection=new Map();let currentRecordings=[];
+function updateSelection(){
+  const values=[...selection.values()],available=values.filter(item=>item.available);
+  document.querySelector('#selected-summary').textContent='已选 '+values.length+' 项，视频总大小 '+formatBytes(available.reduce((sum,item)=>sum+item.bytes,0));
+  document.querySelector('#delete-selected').disabled=bulkBusy||!values.length;
+  document.querySelector('#download-selected').disabled=bulkBusy||!values.length||available.length!==values.length;
+  const eligible=currentRecordings.filter(item=>item.deletable),all=document.querySelector('#select-all');
+  all.disabled=bulkBusy||!eligible.length;all.checked=!!eligible.length&&eligible.every(item=>selection.has(item.url));
+  all.indeterminate=!all.checked&&eligible.some(item=>selection.has(item.url));
+  for(const checkbox of document.querySelectorAll('.recording-select'))checkbox.disabled=bulkBusy||checkbox.dataset.selectable!=='true';
+  for(const button of document.querySelectorAll('.delete-button'))if(button.id!=='delete-selected')button.disabled=bulkBusy;
+}
 function formatBytes(bytes){
   const units=['B','KiB','MiB','GiB','TiB'];let unit=0;
   while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
@@ -57,6 +72,7 @@ async function refreshStorage(){
 }
 player.addEventListener('error',()=>{message.textContent='无法播放。浏览器可能不支持此录像的编码，可下载后用系统播放器打开。';});
 async function refresh(){
+  if(bulkBusy)return;
   refreshStorage();
   message.textContent='正在查询…';
   const params=new URLSearchParams();
@@ -64,9 +80,23 @@ async function refresh(){
   try{
     const response=await fetch('/api/recordings?'+params);
     const data=await response.json();if(!response.ok)throw Error(data.error||'查询失败');
+    currentRecordings=data;
+    const visible=new Map(data.map(item=>[item.url,item]));
+    for(const [url,item] of selection){if(!visible.has(url)||visible.get(url).version!==item.version)selection.delete(url);else selection.set(url,visible.get(url));}
     const rows=document.querySelector('#rows');rows.replaceChildren();
     for(const item of data){
       const row=document.createElement('tr');
+      const choice=document.createElement('td'),checkbox=document.createElement('input');checkbox.type='checkbox';
+      checkbox.className='recording-select';checkbox.dataset.selectable=String(item.deletable);
+      checkbox.setAttribute('aria-label','选择 '+item.file);checkbox.checked=selection.has(item.url);checkbox.disabled=!item.deletable;
+      checkbox.onchange=()=>{
+        if(checkbox.checked){
+          if(selection.size>=100){checkbox.checked=false;document.querySelector('#management-message').textContent='每批最多100项，请减少选择。';return;}
+          selection.set(item.url,item);
+        }else selection.delete(item.url);
+        updateSelection();
+      };
+      choice.append(checkbox);row.append(choice);
       for(const value of [item.file,item.started_utc,(item.duration_us/1e6).toFixed(3)+' 秒',(item.bytes/1024).toFixed(1)+' KB']){
         const cell=document.createElement('td');cell.textContent=value;row.append(cell);
       }
@@ -84,6 +114,7 @@ async function refresh(){
       }
       row.append(cell);rows.append(row);
     }
+    updateSelection();
     message.textContent=data.length?'共 '+data.length+' 段录像':'暂无匹配录像；请先完成一段录像，再刷新。';
   }catch(error){message.textContent='查询失败：'+error.message;}
 }
@@ -105,6 +136,45 @@ async function removeRecording(item,button){
     await refresh();
   }catch(error){feedback.textContent='删除失败：'+error.message;button.disabled=false;}
 }
+document.querySelector('#select-all').onchange=event=>{
+  const eligible=currentRecordings.filter(item=>item.deletable);
+  if(event.target.checked&&eligible.length>100){event.target.checked=false;document.querySelector('#management-message').textContent='当前列表超过100项，请先按时间筛选或逐项选择。';return;}
+  selection.clear();if(event.target.checked)for(const item of eligible)selection.set(item.url,item);
+  for(const checkbox of document.querySelectorAll('.recording-select')){
+    const row=checkbox.closest('tr'),index=[...row.parentNode.children].indexOf(row);checkbox.checked=selection.has(currentRecordings[index].url);
+  }
+  updateSelection();
+};
+async function batchOperation(action){
+  if(bulkBusy||!selection.size)return;
+  const items=[...selection.values()],total=items.reduce((sum,item)=>sum+(item.available?item.bytes:0),0);
+  const feedback=document.querySelector('#management-message');
+  if(action==='download'&&(items.some(item=>!item.available)||total>1024*1024*1024)){
+    feedback.textContent='请选择存在的视频，且每批视频总大小不超过1 GiB。';return;
+  }
+  if(action==='delete'&&!window.confirm('永久删除/移除所选 '+items.length+' 项？\n视频总大小：'+formatBytes(total)+'\n'+items.slice(0,10).map(item=>decodeURIComponent(item.url.slice(7))).join('\n')+(items.length>10?'\n其余 '+(items.length-10)+' 项…':'')+'\n删除后无法撤销。'))return;
+  bulkBusy=true;updateSelection();feedback.textContent=action==='download'?'正在准备ZIP下载…':'正在批量删除…';
+  try{
+    const parameters=new URLSearchParams();for(const item of items){parameters.append('file',decodeURIComponent(item.url.slice(7)));parameters.append('version',item.version);}
+    const response=await fetch('/api/recordings/'+action+'-batch',{method:'POST',
+      headers:{'X-Recorder-Control':'1','Content-Type':'application/x-www-form-urlencoded'},body:parameters.toString()});
+    const data=await response.json();if(!response.ok)throw Error(data.error||'批量操作失败');
+    if(action==='download'){
+      const link=document.createElement('a');link.href=data.url;link.download=data.filename;document.body.append(link);link.click();link.remove();
+      feedback.textContent='已开始下载：'+items.length+' 段录像，ZIP大小 '+formatBytes(data.bytes)+'。';
+    }else{
+      const failed=data.results.filter(item=>!item.deleted),deleted=new Set(data.results.filter(item=>item.deleted).map(item=>item.file));
+      for(const item of items)if(deleted.has(decodeURIComponent(item.url.slice(7)))){
+        selection.delete(item.url);
+        if(player.currentSrc&&new URL(player.currentSrc).pathname===new URL(item.url,location.href).pathname){player.pause();player.removeAttribute('src');player.load();document.querySelector('#playing').textContent='请选择录像';}
+      }
+      feedback.textContent='成功删除/移除 '+data.deleted_count+' 项，失败 '+data.failed_count+' 项。'+failed.map(item=>item.file+'：'+item.error).join('；');
+    }
+  }catch(error){feedback.textContent='批量操作失败：'+error.message;}
+  finally{bulkBusy=false;await refresh();updateSelection();}
+}
+document.querySelector('#download-selected').onclick=()=>batchOperation('download');
+document.querySelector('#delete-selected').onclick=()=>batchOperation('delete');
 document.querySelector('#filters').onsubmit=event=>{event.preventDefault();refresh();};refresh();
 let actionBusy=false, previousActive=false, ticks=0;
 const controlStatus=document.querySelector('#control-status'),controlMessage=document.querySelector('#control-message');

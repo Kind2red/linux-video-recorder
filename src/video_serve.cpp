@@ -25,6 +25,7 @@ struct Descriptor {
     int value;
     explicit Descriptor(int fd) : value(fd) {}
     ~Descriptor() { if (value >= 0) close(value); }
+    Descriptor(Descriptor&& other) noexcept : value(other.value) { other.value = -1; }
     Descriptor(const Descriptor&) = delete;
     Descriptor& operator=(const Descriptor&) = delete;
 };
@@ -151,7 +152,7 @@ uint64_t integer(const string& value)
 
 // 删除仅面向已索引的MP4。真实文件在unlinkat时删除，原始索引保留审计记录。
 // 独立删除标记避免录像子进程下次重写index.tsv时把已删除记录重新显示出来。
-string delete_recording(const fs::path& root, const string& relative, const string& expected)
+string delete_recording(const fs::path& root, const string& relative, const string& expected, bool already_locked = false)
 {
     const fs::path requested(relative);
     if (relative.empty() || requested.is_absolute() || requested.extension() != ".mp4")
@@ -163,8 +164,9 @@ string delete_recording(const fs::path& root, const string& relative, const stri
             throw runtime_error("Invalid recording path");
         parts.push_back(name);
     }
-    Descriptor lock_file(open((root / ".recording-delete.lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (lock_file.value < 0 || flock(lock_file.value, LOCK_EX) < 0) throw runtime_error("Cannot lock recording deletion");
+    Descriptor lock_file(already_locked ? -1 : open((root / ".recording-delete.lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!already_locked && (lock_file.value < 0 || flock(lock_file.value, LOCK_EX) < 0))
+        throw runtime_error("Cannot lock recording deletion");
     Descriptor directory(open(root.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
     if (directory.value < 0) throw runtime_error("Cannot open recording root");
     for (size_t i = 0; i + 1 < parts.size(); ++i) {
@@ -173,7 +175,7 @@ string delete_recording(const fs::path& root, const string& relative, const stri
         close(directory.value); directory.value = next;
     }
     const string name = parts.back();
-    Descriptor index_file(openat(directory.value, "index.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    Descriptor index_file(openat(directory.value, "index.tsv", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
     struct stat index_info{};
     if (index_file.value < 0 || fstat(index_file.value, &index_info) < 0 || !S_ISREG(index_info.st_mode))
         throw runtime_error("Recording index is missing or unsafe");
@@ -215,12 +217,15 @@ string delete_recording(const fs::path& root, const string& relative, const stri
     return "{\"deleted\":true,\"already_deleted\":false}";
 }
 
+#include "recording_bulk.hpp"
+
 void serve(int client, const fs::path& root, RecorderController& recorder)
 {
     const timeval timeout{3, 0};
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     bool head = false;
+    downloads.prune();
     try {
         string request;
         array<char, 4096> buffer{};
@@ -267,7 +272,8 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
         if (route == "/api/recorder/status" && (method == "GET" || head)) {
             reply(client, 200, "OK", recorder_json(), head); return;
         }
-        if (route == "/api/recorder/start" || route == "/api/recorder/stop" || route == "/api/recordings/delete") {
+        if (route == "/api/recorder/start" || route == "/api/recorder/stop" || route == "/api/recordings/delete" ||
+            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch") {
             if (method != "POST") {
                 reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: POST\r\n"); return;
             }
@@ -278,7 +284,8 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
             }
             if (fields.count("transfer-encoding")) throw runtime_error("Chunked request body unsupported");
             const uint64_t length = fields.count("content-length") ? integer(fields["content-length"]) : 0;
-            if (length > 4096) throw runtime_error("Control request body too large");
+            const bool bulk = route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch";
+            if (length > (bulk ? 65536 : 4096)) throw runtime_error("Control request body too large");
             const size_t body_start = request.find("\r\n\r\n") + 4;
             string body = request.substr(body_start);
             while (body.size() < length) {
@@ -288,6 +295,19 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
                 body.append(buffer.data(), static_cast<size_t>(count));
             }
             if (body.size() != length) throw runtime_error("Unexpected control body bytes");
+            if (bulk) {
+                if (fields["content-type"] != "application/x-www-form-urlencoded")
+                    throw runtime_error("Batch request requires form-urlencoded body");
+                const auto selected = parse_selection(body);
+                if (route == "/api/recordings/delete-batch") {
+                    reply(client, 200, "OK", delete_batch(root, selected), false);
+                } else {
+                    const auto ticket = downloads.prepare(selected, root);
+                    reply(client, 200, "OK", "{\"url\":" + json_string(ticket.first) +
+                          ",\"bytes\":" + to_string(ticket.second) + ",\"filename\":\"recordings.zip\"}", false);
+                }
+                return;
+            }
             if (route == "/api/recordings/delete") {
                 if (fields["content-type"] != "application/x-www-form-urlencoded")
                     throw runtime_error("Delete request requires form-urlencoded body");
@@ -339,6 +359,23 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
         }
         if (method == "POST") {
             reply(client, 405, "Method Not Allowed", "{}", false, "application/json", "Allow: GET, HEAD\r\n"); return;
+        }
+        if (route.rfind("/api/downloads/", 0) == 0) {
+            if (head) { reply(client, 405, "Method Not Allowed", "{}", true, "application/json", "Allow: GET\r\n"); return; }
+            const auto archive = downloads.take(route.substr(15));
+            if (!archive) { reply(client, 404, "Not Found", "{}", false); return; }
+            if (!send_all(client, headers(200, "OK", "application/zip", archive->size,
+                          "Content-Disposition: attachment; filename=\"recordings.zip\"\r\n"))) return;
+            array<char, 65536> data{};
+            uint64_t offset = 0;
+            while (offset < archive->size && !stop_requested) {
+                const ssize_t count = pread(fileno(archive->file), data.data(),
+                    min<uint64_t>(data.size(), archive->size - offset), static_cast<off_t>(offset));
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0 || !send_all(client, string(data.data(), static_cast<size_t>(count)))) return;
+                offset += static_cast<uint64_t>(count);
+            }
+            return;
         }
         if (route == "/") {
             reply(client, 200, "OK", playback_page, head, "text/html; charset=utf-8");
