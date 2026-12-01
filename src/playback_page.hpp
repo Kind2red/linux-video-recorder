@@ -20,6 +20,13 @@ button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}field
 <article>录像目录实际占用<strong id="directory-bytes">—</strong><span>含视频、索引及其他文件</span></article>
 <article>所在文件系统可用<strong id="available-bytes">—</strong><span>WSL数值，非Windows宿主盘剩余量</span></article>
 </section><p id="storage-note" role="status">统计全部录像目录，不受时间筛选影响；每5秒更新。</p>
+<fieldset><legend>存储保护</legend><form id="storage-policy-form">
+<label>录像容量上限（GiB，0不限制）<input id="max-storage-gib" type="number" min="0" max="16384" step="any" value="10" required></label>
+<label>最低可用空间（GiB，0不保留）<input id="min-free-gib" type="number" min="0" max="16384" step="any" value="1" required></label><br>
+<label><input id="auto-cleanup" type="checkbox" style="width:auto">开启循环清理：必要时永久删除最早的已完成录像</label>
+<button id="save-storage-policy">保存策略</button></form>
+<p id="policy-message" role="status">默认达到限制只停止录像，不自动删除。</p>
+<p>容量含视频和正在写入的临时文件；最低可用空间为WSL文件系统数值。每秒检查，仅保护本服务启动的录像。</p></fieldset>
 <fieldset><legend>录像控制</legend><p id="control-status" role="status">正在连接服务…</p>
 <form id="recorder-form"><label>总时长（秒）<input id="total-seconds" type="number" min="1" max="86400" value="60" required></label>
 <label>每段（秒）<input id="segment-seconds" type="number" min="1" max="86400" value="5" required></label>
@@ -37,6 +44,7 @@ button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}field
 <script>
 const player=document.querySelector('#player'), message=document.querySelector('#message');
 let storageBusy=false,bulkBusy=false;
+let policyLoaded=false,policyDirty=false,policyError="";
 const selection=new Map();let currentRecordings=[];
 function updateSelection(){
   const values=[...selection.values()],available=values.filter(item=>item.available);
@@ -53,6 +61,32 @@ function formatBytes(bytes){
   const units=['B','KiB','MiB','GiB','TiB'];let unit=0;
   while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
   return bytes.toFixed(unit?2:0)+' '+units[unit];
+}
+async function refreshPolicy(fill=false){
+  try{
+    const response=await fetch('/api/storage/policy');if(!response.ok)throw Error('策略读取失败');
+    const policy=await response.json();
+    if(!policyLoaded||fill){
+      document.querySelector('#max-storage-gib').value=Number((policy.max_bytes/(1024**3)).toFixed(9));
+      document.querySelector('#min-free-gib').value=Number((policy.min_free_bytes/(1024**3)).toFixed(9));
+      document.querySelector('#auto-cleanup').checked=policy.auto_delete;policyLoaded=true;
+    }
+    document.querySelector('#policy-message').textContent=policyError||(policyDirty?'设置尚未保存。':policy.message+(policy.deleted_count?'；本次服务累计清理 '+policy.deleted_count+' 项':''));
+  }catch(error){document.querySelector('#policy-message').textContent='无法读取存储保护策略，请确认服务运行。';}
+}
+async function saveStoragePolicy(event){
+  event.preventDefault();const auto=document.querySelector('#auto-cleanup').checked;
+  if(auto&&!window.confirm('开启循环清理后，启动录像前或录像期间达到限制时，将永久删除当前录像目录中最早的已完成录像。此操作无法撤销。确认保存并开启？'))return;
+  const button=document.querySelector('#save-storage-policy');button.disabled=true;
+  try{
+    const response=await fetch('/api/storage/policy',{method:'POST',
+      headers:{'X-Recorder-Control':'1','Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({max_bytes:Math.round(Number(document.querySelector('#max-storage-gib').value)*1024**3),
+        min_free_bytes:Math.round(Number(document.querySelector('#min-free-gib').value)*1024**3),auto_delete:auto?'1':'0',confirm_cleanup:auto?'1':'0'}).toString()});
+    const data=await response.json();if(!response.ok)throw Error(data.error||'策略保存失败');
+    policyDirty=false;policyError='';await refreshPolicy(true);
+  }catch(error){policyError='保存失败：'+error.message;document.querySelector('#policy-message').textContent=policyError;}
+  finally{button.disabled=false;}
 }
 async function refreshStorage(){
   if(storageBusy)return;storageBusy=true;
@@ -72,6 +106,7 @@ async function refreshStorage(){
 }
 player.addEventListener('error',()=>{message.textContent='无法播放。浏览器可能不支持此录像的编码，可下载后用系统播放器打开。';});
 async function refresh(){
+  refreshPolicy();
   if(bulkBusy)return;
   refreshStorage();
   message.textContent='正在查询…';
@@ -176,10 +211,10 @@ async function batchOperation(action){
 document.querySelector('#download-selected').onclick=()=>batchOperation('download');
 document.querySelector('#delete-selected').onclick=()=>batchOperation('delete');
 document.querySelector('#filters').onsubmit=event=>{event.preventDefault();refresh();};refresh();
-let actionBusy=false, previousActive=false, ticks=0;
+let actionBusy=false, previousActive=false, ticks=0,controlError="";
 const controlStatus=document.querySelector('#control-status'),controlMessage=document.querySelector('#control-message');
 const startButton=document.querySelector('#start-recording'),stopButton=document.querySelector('#stop-recording');
-const labels={idle:'未开始',starting:'正在连接视频源',recording:'录像中',reconnecting:'断线，正在重连',stopping:'正在停止并保存',stopped:'已停止',error:'录像异常退出'};
+const labels={idle:'未开始',starting:'正在连接视频源',recording:'录像中',reconnecting:'断线，正在重连',stopping:'正在停止并保存',stopped:'已停止',error:'录像异常退出',storage_stopped:'存储保护已停止录像'};
 async function pollStatus(){
   try{
     const response=await fetch('/api/recorder/status');if(!response.ok)throw Error('状态查询失败');
@@ -189,13 +224,15 @@ async function pollStatus(){
     stopButton.disabled=actionBusy||!data.active||data.state==='stopping';
     if(!data.enabled)controlMessage.textContent='请在启动回放服务时用 --source 配置视频输入地址。';
     else if(data.state==='error')controlMessage.textContent='录像进程退出码：'+data.exit_code+'。请检查输入服务、剩余空间或输出目录；可以重新开始。';
+    else if(data.stop_reason)controlMessage.textContent=data.stop_reason;
     else if(data.directory)controlMessage.textContent='录像目录：'+data.directory;
+    if(controlError)controlMessage.textContent=controlError;
     if((previousActive&&!data.active)||(data.active&&++ticks%5===0))refresh();
     previousActive=data.active;
   }catch(error){controlStatus.textContent='服务连接失败，请确认服务终端仍在运行。';startButton.disabled=true;stopButton.disabled=true;}
 }
 async function control(action){
-  if(actionBusy)return;actionBusy=true;startButton.disabled=true;stopButton.disabled=true;
+  if(actionBusy)return;controlError='';actionBusy=true;startButton.disabled=true;stopButton.disabled=true;
   const options={method:'POST',headers:{'X-Recorder-Control':'1'}};
   if(action==='start'){
     options.headers['Content-Type']='application/x-www-form-urlencoded';
@@ -205,10 +242,12 @@ async function control(action){
   try{
     const response=await fetch('/api/recorder/'+action,options),data=await response.json();
     if(!response.ok)throw Error(data.error||'操作失败');
-  }catch(error){controlMessage.textContent='操作失败：'+error.message;}
+  }catch(error){controlError='操作失败：'+error.message;controlMessage.textContent=controlError;}
   finally{actionBusy=false;await pollStatus();}
 }
 document.querySelector('#recorder-form').onsubmit=event=>{event.preventDefault();control('start');};
-stopButton.onclick=()=>control('stop');pollStatus();setInterval(pollStatus,1000);setInterval(refreshStorage,5000);
+document.querySelector('#storage-policy-form').onsubmit=saveStoragePolicy;
+for(const id of ['max-storage-gib','min-free-gib','auto-cleanup'])document.getElementById(id).onchange=()=>{policyDirty=true;policyError='';document.querySelector('#policy-message').textContent='设置尚未保存。';};
+stopButton.onclick=()=>control('stop');pollStatus();setInterval(pollStatus,1000);setInterval(refreshStorage,5000);setInterval(refreshPolicy,5000);
 
 </script></html>)HTML";

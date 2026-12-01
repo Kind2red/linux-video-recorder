@@ -393,7 +393,7 @@ python3 tests/test_recorder_control.py
 
 HTTP接口：`GET /api/storage`，支持HEAD。返回video_count、video_bytes、temporary_count、temporary_bytes、directory_bytes、directory_allocated_bytes、filesystem_available_bytes、filesystem_capacity_bytes和skipped_files。
 
-源码：`src/storage_stats.hpp`负责扫描与去重，`src/video_serve.cpp`提供接口，`src/playback_page.hpp`显示统计。修改后需重启网页服务并刷新浏览器；无需重启Windows摄像头输入。此功能只统计，不自动删除录像，也不限制录制容量。
+源码：`src/storage_stats.hpp`负责扫描与去重，`src/video_serve.cpp`提供接口，`src/playback_page.hpp`显示统计。修改后需重启网页服务并刷新浏览器；无需重启Windows摄像头输入。统计接口本身只统计；容量保护与可选循环清理见后文。
 
 ```bash
 python3 tests/test_storage.py
@@ -457,3 +457,23 @@ python3 tests/test_bulk.py
 全部测试仅使用临时生成文件。覆盖ZIP CRC/逐字节内容、UTF-8名称、同名文件目录隔离、一次性令牌、待下载数量限制、1GiB/100项边界、无效/重复/过期版本选择整批拒绝、特殊文件不阻塞、删除执行中的部分失败、重试及缺失记录移除。原单条删除、回放、占用统计测试通过。Windows Edge实际验证全选、刷新保留选择、ZIP下载后校验两段文件、批量删除取消与确认、列表清空和空间刷新，未操作用户真实录像。
 
 更新后先停止网页录像，重启WSL网页服务并刷新浏览器，即可看到多选工具栏。
+
+## 容量保护与可选循环清理
+
+网页新增“存储保护”面板：默认录像上限10 GiB，最低剩余空间1 GiB，循环删除关闭。达到任一限制时拒绝开始或停止正在进行的网页录像，并显示停止原因。停止后不会自行恢复，请调整策略或释放空间后重新开始。
+
+只有勾选循环删除、保存并确认后，才允许自动删除旧录像。清理按索引中的开始时间从早到晚，只删除已完成且已索引的MP4；正在写入的临时段、无索引素材不会删除。每轮最多尝试100项，清理不足或出现错误时停止录像。空闲时保存策略不会清理；下一次开始录像前可能先清理，因此即使后续输入连接失败，已经确认开启的清理仍可能发生。
+
+策略保存到录像根目录`.storage-policy.tsv`，服务重启后继续使用；累计清理数量只统计本次服务。每个阈值设0表示关闭该项限制，两项都关闭时不能开启循环删除。页面使用GiB（1024³字节）。
+
+保护在开始前及录制中每秒检查，不依赖浏览器保持打开，只管理本网页服务启动的子进程，不管理其他终端手动运行的录像。容量计算包含根目录内全部视频和临时视频，含旧素材与无索引视频；这些文件占用可能导致无法通过清理恢复空间。检查间隔及停止收尾仍可能产生额外数据，因此不是严格的字节上限，也不保证磁盘绝不写满。最低剩余空间来自WSL文件系统，不代表Windows宿主盘剩余空间。
+
+接口：GET/HEAD `/api/storage/policy`；POST同地址保存form-urlencoded的`max_bytes`、`min_free_bytes`、`auto_delete`（0或1）。开启清理须另传`confirm_cleanup=1`，沿用控制请求头及同源校验。录像状态增加`storage_stopped`及`stop_reason`。服务仍用于本机开发，不含用户认证。
+
+更新后先停止网页录像，再重启WSL网页服务并刷新浏览器；无需重启Windows摄像头输入服务。
+
+```bash
+python3 tests/test_storage_guard.py
+```
+
+测试仅使用临时生成数据，覆盖默认不删、阈值与确认校验、超限拒绝、录制中容量/低剩余空间停止、收尾解码、最早完整录像优先清理、临时与无索引文件保护、策略重启持久化及空闲不清理。未实际填满磁盘。原录像控制、空间统计、回放、批量及逐条删除回归通过。Windows Edge使用隔离测试目录验证保存、取消/确认开启、开始前清理、继续录像、手动停止和刷新后的策略显示；未删除用户真实录像。

@@ -21,6 +21,7 @@ struct RecorderStatus {
     string state = "idle";
     string directory;
     int exit_code = -1;
+    string stop_reason;
 };
 
 // 服务只管理自己启动的一个录像子进程，不会停止用户在别的终端启动的录像。
@@ -61,7 +62,7 @@ class RecorderController {
         do { waited = waitpid(child, &result, 0); } while (waited < 0 && errno == EINTR);
         lock_guard<mutex> lock(mutex_);
         status_.exit_code = waited < 0 ? -1 : WIFEXITED(result) ? WEXITSTATUS(result) : 128 + WTERMSIG(result);
-        status_.state = status_.exit_code == 0 ? "stopped" : "error";
+        status_.state = !status_.stop_reason.empty() ? "storage_stopped" : status_.exit_code == 0 ? "stopped" : "error";
         status_.active = false;
         pid_ = -1;
         finished_.notify_all();
@@ -121,6 +122,7 @@ public:
         status_.state = "starting";
         status_.directory = directory.string();
         status_.exit_code = -1;
+        status_.stop_reason.clear();
         try { monitor_ = thread([this, fd = descriptors[0], child] { monitor(fd, child); }); }
         catch (...) {
             kill(child, SIGKILL);
@@ -136,6 +138,15 @@ public:
         if (pid_ <= 0) return; // 重复停止是幂等操作。
         status_.state = "stopping";
         kill(pid_, SIGINT); // 让录像程序写文件尾和索引，不直接强制终止。
+    }
+
+    void stop_for_storage(const string& reason)
+    {
+        lock_guard<mutex> lock(mutex_);
+        if (pid_ <= 0) return;
+        status_.stop_reason = reason;
+        status_.state = "stopping";
+        kill(pid_, SIGINT);
     }
 
     ~RecorderController()

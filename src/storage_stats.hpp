@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <filesystem>
 #include <map>
@@ -42,7 +43,10 @@ inline StorageStats storage_stats(const std::filesystem::path& root)
         const auto path = item->path();
         struct stat info{};
         // lstat不跟随符号链接；录像目录外的文件不计入。
-        if (lstat(path.c_str(), &info) < 0) ++result.skipped_files;
+        if (lstat(path.c_str(), &info) < 0) {
+            // 正常发布/清理期间消失的文件不是权限或扫描故障。
+            if (errno != ENOENT && errno != ENOTDIR) ++result.skipped_files;
+        }
         else if (S_ISREG(info.st_mode) && info.st_size >= 0 && info.st_blocks >= 0) {
             const std::string name = path.filename().string();
             const size_t part = name.rfind(".part-");

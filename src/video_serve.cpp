@@ -218,8 +218,9 @@ string delete_recording(const fs::path& root, const string& relative, const stri
 }
 
 #include "recording_bulk.hpp"
+#include "storage_guard.hpp"
 
-void serve(int client, const fs::path& root, RecorderController& recorder)
+void serve(int client, const fs::path& root, RecorderController& recorder, StorageGuard& guard)
 {
     const timeval timeout{3, 0};
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -267,13 +268,16 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
             const auto value = recorder.status();
             return string("{\"enabled\":") + (value.enabled ? "true" : "false") +
                 ",\"active\":" + (value.active ? "true" : "false") + ",\"state\":" + json_string(value.state) +
-                ",\"directory\":" + json_string(value.directory) + ",\"exit_code\":" + to_string(value.exit_code) + "}";
+                ",\"directory\":" + json_string(value.directory) + ",\"exit_code\":" + to_string(value.exit_code) + ",\"stop_reason\":" + json_string(value.stop_reason) + "}";
         };
+        if (route == "/api/storage/policy" && (method == "GET" || head)) {
+            reply(client, 200, "OK", guard.json(), head); return;
+        }
         if (route == "/api/recorder/status" && (method == "GET" || head)) {
             reply(client, 200, "OK", recorder_json(), head); return;
         }
         if (route == "/api/recorder/start" || route == "/api/recorder/stop" || route == "/api/recordings/delete" ||
-            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch") {
+            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch" || route == "/api/storage/policy") {
             if (method != "POST") {
                 reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: POST\r\n"); return;
             }
@@ -295,6 +299,25 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
                 body.append(buffer.data(), static_cast<size_t>(count));
             }
             if (body.size() != length) throw runtime_error("Unexpected control body bytes");
+            if (route == "/api/storage/policy") {
+                if (fields["content-type"] != "application/x-www-form-urlencoded") throw runtime_error("Policy requires form-urlencoded body");
+                map<string, string> parameters;
+                istringstream pairs(body);
+                string pair;
+                while (getline(pairs, pair, '&')) {
+                    const size_t equal = pair.find('=');
+                    if (equal == string::npos) throw runtime_error("Invalid policy parameters");
+                    const string key = pair.substr(0, equal), value = url_decode(pair.substr(equal + 1));
+                    if ((key != "max_bytes" && key != "min_free_bytes" && key != "auto_delete" && key != "confirm_cleanup") ||
+                        !parameters.emplace(key, value).second) throw runtime_error("Unknown or duplicate policy parameter");
+                }
+                if (!parameters.count("max_bytes") || !parameters.count("min_free_bytes") ||
+                    !parameters.count("auto_delete") || (parameters["auto_delete"] != "0" && parameters["auto_delete"] != "1"))
+                    throw runtime_error("Missing or invalid storage policy");
+                guard.save({integer(parameters["max_bytes"]), integer(parameters["min_free_bytes"]), parameters["auto_delete"] == "1"},
+                           parameters["confirm_cleanup"] == "1");
+                reply(client, 200, "OK", guard.json(), false); return;
+            }
             if (bulk) {
                 if (fields["content-type"] != "application/x-www-form-urlencoded")
                     throw runtime_error("Batch request requires form-urlencoded body");
@@ -354,6 +377,8 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
                     throw runtime_error("Recording seconds must be in [1, 86400]");
             }
             if (integer(retries) > 100) throw runtime_error("Retries must be in [0, 100]");
+            if (recorder.status().active) throw RecorderConflict("A recording is already active");
+            guard.before_start();
             recorder.start(total, segment, retries);
             reply(client, 202, "Accepted", recorder_json(), false); return;
         }
@@ -493,9 +518,9 @@ class Workers {
     bool stopping_ = false;
     vector<thread> threads_;
 public:
-    Workers(const fs::path& root, RecorderController& recorder)
+    Workers(const fs::path& root, RecorderController& recorder, StorageGuard& guard)
     {
-        for (int i = 0; i < 4; ++i) threads_.emplace_back([this, root, &recorder] {
+        for (int i = 0; i < 4; ++i) threads_.emplace_back([this, root, &recorder, &guard] {
             while (true) {
                 int fd;
                 {
@@ -505,7 +530,7 @@ public:
                     fd = queue_.front(); queue_.pop_front();
                 }
                 Descriptor client(fd);
-                serve(client.value, root, recorder);
+                serve(client.value, root, recorder, guard);
             }
         });
     }
@@ -566,7 +591,8 @@ int main(int argc, char* argv[])
         signal(SIGTERM, request_stop);
         const fs::path binary = fs::canonical("/proc/self/exe").parent_path() / "video_segment";
         RecorderController recorder(root, binary, source);
-        Workers workers(root, recorder);
+        StorageGuard guard(root, recorder);
+        Workers workers(root, recorder, guard);
         cout << "Playback server: http://" << bind_address << ':' << ntohs(address.sin_port) << "/\n" << flush;
         while (!stop_requested) {
             pollfd event{listener.value, POLLIN, 0};
