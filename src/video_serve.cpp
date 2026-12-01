@@ -1,6 +1,7 @@
 #include "recording_index.hpp"
 #include "playback_page.hpp"
 #include "recorder_controller.hpp"
+#include "storage_stats.hpp"
 #include <algorithm>
 #include <cstring>
 #include <cctype>
@@ -243,6 +244,19 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
         if (route == "/") {
             reply(client, 200, "OK", playback_page, head, "text/html; charset=utf-8");
             return;
+        }
+        if (route == "/api/storage") {
+            const auto value = storage_stats(root);
+            const string json = "{\"video_count\":" + to_string(value.video_count) +
+                ",\"video_bytes\":" + to_string(value.video_bytes) +
+                ",\"temporary_count\":" + to_string(value.temporary_count) +
+                ",\"temporary_bytes\":" + to_string(value.temporary_bytes) +
+                ",\"directory_bytes\":" + to_string(value.directory_bytes) +
+                ",\"directory_allocated_bytes\":" + to_string(value.directory_allocated_bytes) +
+                ",\"filesystem_available_bytes\":" + to_string(value.filesystem_available_bytes) +
+                ",\"filesystem_capacity_bytes\":" + to_string(value.filesystem_capacity_bytes) +
+                ",\"skipped_files\":" + to_string(value.skipped_files) + "}";
+            reply(client, 200, "OK", json, head); return;
         }
         if (route == "/api/recordings") {
             map<string, string> filters;

@@ -378,3 +378,25 @@ python3 tests/test_recorder_control.py
 ```
 
 覆盖四个并发开始请求仅一个成功、输入参数和请求来源校验、正常录像、重连恢复、停止收尾、重复停止、再次开始和新目录、总时长自动停止、异常状态、服务退出后无遗留录像进程。原回放、Range、默认只回放服务的行为通过回归验证。另用Windows Edge真实点击开始和停止，确认按钮状态、完成后列表刷新、新生成录像可播放；该浏览器验证使用模拟画面，不开启真实摄像头。
+
+
+## 录像占用与剩余空间
+
+页面顶部新增空间统计，每5秒刷新，点“查询 / 刷新”也会更新：
+
+- 视频文件总大小与数量：扫描启动时指定的录像根目录及子目录，包含.mp4、.mkv、.mov、.ts（不区分大小写），包括旧录像、无索引视频和测试素材。不受列表时间筛选影响。
+- 录像临时文件：统计上述视频格式的.part-*文件，包含正在写入和异常中断遗留的文件。
+- 录像目录实际占用：该目录内全部普通文件（包括索引、音频和其他文件）的Linux已分配磁盘块总和；不包含目录元数据。
+- 所在文件系统可用：录像目录所在Linux文件系统的available值。WSL虚拟磁盘的可用值不等于Windows宿主盘的剩余空间，不应据此推断C盘空间。
+
+普通文件大小按字节数统计，实际占用按st_blocks×512统计；稀疏文件、块分配等会导致两者不同。硬链接按设备号+inode去重，符号链接不计入。扫描期间文件可能增长、发布或删除，所以这是近似实时快照，不能作为完全一致的事务数据；有文件读取失败时页面显示统计不完整提示。
+
+HTTP接口：`GET /api/storage`，支持HEAD。返回video_count、video_bytes、temporary_count、temporary_bytes、directory_bytes、directory_allocated_bytes、filesystem_available_bytes、filesystem_capacity_bytes和skipped_files。
+
+源码：`src/storage_stats.hpp`负责扫描与去重，`src/video_serve.cpp`提供接口，`src/playback_page.hpp`显示统计。修改后需重启网页服务并刷新浏览器；无需重启Windows摄像头输入。此功能只统计，不自动删除录像，也不限制录制容量。
+
+```bash
+python3 tests/test_storage.py
+```
+
+测试覆盖无索引视频、旧视频、大写扩展名、临时文件增长、发布时硬链接去重、符号链接排除、文件删除后的更新、稀疏文件的逻辑大小与已分配空间、HEAD及页面字段；原回放测试通过。

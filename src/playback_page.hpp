@@ -9,7 +9,16 @@ table{width:100%;border-collapse:collapse;background:white}th,td{text-align:left
 button,input{font:inherit;padding:8px;margin:4px}button{cursor:pointer}#message{color:#454f61}
 fieldset{border:1px solid #ccd4df;border-radius:10px;margin:20px 0;background:white;padding:16px}
 button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}fieldset input{width:90px}
+.storage{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:20px 0}
+.storage article{background:white;padding:16px;border:1px solid #ccd4df;border-radius:10px}
+.storage strong{display:block;font-size:24px;margin:8px 0}.storage span{color:#454f61}
 </style><h1>录像控制与回放</h1><p>查看已经保存的录像，选择一段播放。时间筛选使用 UTC，北京时间减去 8 小时。</p>
+<section class="storage" aria-label="存储空间">
+<article>视频文件总大小<strong id="video-bytes">—</strong><span id="video-count">正在统计</span></article>
+<article>录像临时文件<strong id="temporary-bytes">—</strong><span id="temporary-count">正在写入或中断遗留</span></article>
+<article>录像目录实际占用<strong id="directory-bytes">—</strong><span>含视频、索引及其他文件</span></article>
+<article>所在文件系统可用<strong id="available-bytes">—</strong><span>WSL数值，非Windows宿主盘剩余量</span></article>
+</section><p id="storage-note" role="status">统计全部录像目录，不受时间筛选影响；每5秒更新。</p>
 <fieldset><legend>录像控制</legend><p id="control-status" role="status">正在连接服务…</p>
 <form id="recorder-form"><label>总时长（秒）<input id="total-seconds" type="number" min="1" max="86400" value="60" required></label>
 <label>每段（秒）<input id="segment-seconds" type="number" min="1" max="86400" value="5" required></label>
@@ -22,8 +31,31 @@ button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}field
 <p id="message" role="status"></p><table><thead><tr><th>开始时间 UTC</th><th>时长</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
 <script>
 const player=document.querySelector('#player'), message=document.querySelector('#message');
+let storageBusy=false;
+function formatBytes(bytes){
+  const units=['B','KiB','MiB','GiB','TiB'];let unit=0;
+  while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
+  return bytes.toFixed(unit?2:0)+' '+units[unit];
+}
+async function refreshStorage(){
+  if(storageBusy)return;storageBusy=true;
+  try{
+    const response=await fetch('/api/storage');if(!response.ok)throw Error('统计失败');
+    const data=await response.json();
+    document.querySelector('#video-bytes').textContent=formatBytes(data.video_bytes);
+    document.querySelector('#video-count').textContent=data.video_count+' 个视频文件（含旧录像和测试视频）';
+    document.querySelector('#temporary-bytes').textContent=formatBytes(data.temporary_bytes);
+    document.querySelector('#temporary-count').textContent=data.temporary_count+' 个临时视频文件';
+    document.querySelector('#directory-bytes').textContent=formatBytes(data.directory_allocated_bytes);
+    document.querySelector('#available-bytes').textContent=formatBytes(data.filesystem_available_bytes);
+    document.querySelector('#storage-note').textContent='统计整个录像目录，不受时间筛选影响；每5秒更新。'+
+      (data.skipped_files?'部分文件未能读取，当前统计可能不完整。':'')+'最后更新：'+new Date().toLocaleTimeString();
+  }catch(error){document.querySelector('#storage-note').textContent='空间统计更新失败，显示的数值可能已过期，请刷新重试。';}
+  finally{storageBusy=false;}
+}
 player.addEventListener('error',()=>{message.textContent='无法播放。浏览器可能不支持此录像的编码，可下载后用系统播放器打开。';});
 async function refresh(){
+  refreshStorage();
   message.textContent='正在查询…';
   const params=new URLSearchParams();
   for(const key of ['from','to']){let v=document.getElementById(key).value;if(v){if(v.length===16)v+=':00';params.set(key,v+'Z');}}
@@ -82,6 +114,6 @@ async function control(action){
   finally{actionBusy=false;await pollStatus();}
 }
 document.querySelector('#recorder-form').onsubmit=event=>{event.preventDefault();control('start');};
-stopButton.onclick=()=>control('stop');pollStatus();setInterval(pollStatus,1000);
+stopButton.onclick=()=>control('stop');pollStatus();setInterval(pollStatus,1000);setInterval(refreshStorage,5000);
 
 </script></html>)HTML";
