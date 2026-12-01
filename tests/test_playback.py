@@ -44,6 +44,9 @@ def main():
             status, headers, page = request("/")
             assert status == 200 and b"<video" in page and b"/api/recordings" in page
             assert headers["Content-Type"].startswith("text/html")
+            control = json.loads(request("/api/recorder/status")[2])
+            assert not control["enabled"] and not control["active"]
+            assert request("/api/recorder/start", "POST", {"X-Recorder-Control": "1", "Content-Type": "application/x-www-form-urlencoded"})[0] == 409
             status, headers, data = request("/api/recordings")
             rows = json.loads(data)
             assert status == 200 and len(rows) == 2

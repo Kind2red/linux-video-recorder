@@ -1,5 +1,6 @@
 #include "recording_index.hpp"
 #include "playback_page.hpp"
+#include "recorder_controller.hpp"
 #include <algorithm>
 #include <cstring>
 #include <cctype>
@@ -134,7 +135,7 @@ uint64_t integer(const string& value)
     return stoull(value);
 }
 
-void serve(int client, const fs::path& root)
+void serve(int client, const fs::path& root, RecorderController& recorder)
 {
     const timeval timeout{3, 0};
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -158,8 +159,8 @@ void serve(int client, const fs::path& root)
         first >> method >> target >> version;
         head = method == "HEAD";
         if (version != "HTTP/1.1" && version != "HTTP/1.0") throw runtime_error("Invalid HTTP version");
-        if (method != "GET" && !head) {
-            reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: GET, HEAD\r\n");
+        if (method != "GET" && !head && method != "POST") {
+            reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: GET, HEAD, POST\r\n");
             return;
         }
         map<string, string> fields;
@@ -177,6 +178,68 @@ void serve(int client, const fs::path& root)
         }
         const size_t query = target.find('?');
         const string route = target.substr(0, query);
+        auto recorder_json = [&] {
+            const auto value = recorder.status();
+            return string("{\"enabled\":") + (value.enabled ? "true" : "false") +
+                ",\"active\":" + (value.active ? "true" : "false") + ",\"state\":" + json_string(value.state) +
+                ",\"directory\":" + json_string(value.directory) + ",\"exit_code\":" + to_string(value.exit_code) + "}";
+        };
+        if (route == "/api/recorder/status" && (method == "GET" || head)) {
+            reply(client, 200, "OK", recorder_json(), head); return;
+        }
+        if (route == "/api/recorder/start" || route == "/api/recorder/stop") {
+            if (method != "POST") {
+                reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: POST\r\n"); return;
+            }
+            // 自定义头阻止跨站表单误启动；本地开发服务仍不包含用户认证。
+            if (fields["x-recorder-control"] != "1" ||
+                (fields.count("origin") && fields["origin"] != "http://" + fields["host"])) {
+                reply(client, 403, "Forbidden", "{}", false); return;
+            }
+            if (fields.count("transfer-encoding")) throw runtime_error("Chunked request body unsupported");
+            const uint64_t length = fields.count("content-length") ? integer(fields["content-length"]) : 0;
+            if (length > 4096) throw runtime_error("Control request body too large");
+            const size_t body_start = request.find("\r\n\r\n") + 4;
+            string body = request.substr(body_start);
+            while (body.size() < length) {
+                if (chrono::steady_clock::now() > deadline) throw runtime_error("Control body timeout");
+                const ssize_t count = recv(client, buffer.data(), min<size_t>(buffer.size(), length - body.size()), 0);
+                if (count <= 0) throw runtime_error("Incomplete control body");
+                body.append(buffer.data(), static_cast<size_t>(count));
+            }
+            if (body.size() != length) throw runtime_error("Unexpected control body bytes");
+            if (route == "/api/recorder/stop") {
+                if (!body.empty()) throw runtime_error("Stop request must have an empty body");
+                recorder.stop(); reply(client, 200, "OK", recorder_json(), false); return;
+            }
+            if (fields["content-type"] != "application/x-www-form-urlencoded")
+                throw runtime_error("Start request requires form-urlencoded body");
+            map<string, string> options;
+            istringstream pairs(body);
+            string pair;
+            while (getline(pairs, pair, '&')) {
+                const size_t equal = pair.find('=');
+                if (equal == string::npos) throw runtime_error("Invalid start option");
+                const string key = url_decode(pair.substr(0, equal)), value = url_decode(pair.substr(equal + 1));
+                if ((key != "total_seconds" && key != "segment_seconds" && key != "retries") ||
+                    !options.emplace(key, value).second) throw runtime_error("Unknown or duplicate start option");
+            }
+            const string total = options.count("total_seconds") ? options["total_seconds"] : "60";
+            const string segment = options.count("segment_seconds") ? options["segment_seconds"] : "5";
+            const string retries = options.count("retries") ? options["retries"] : "5";
+            for (const string& text : {total, segment}) {
+                size_t used;
+                const double seconds = stod(text, &used);
+                if (used != text.size() || !isfinite(seconds) || seconds < 1 || seconds > 86400)
+                    throw runtime_error("Recording seconds must be in [1, 86400]");
+            }
+            if (integer(retries) > 100) throw runtime_error("Retries must be in [0, 100]");
+            recorder.start(total, segment, retries);
+            reply(client, 202, "Accepted", recorder_json(), false); return;
+        }
+        if (method == "POST") {
+            reply(client, 405, "Method Not Allowed", "{}", false, "application/json", "Allow: GET, HEAD\r\n"); return;
+        }
         if (route == "/") {
             reply(client, 200, "OK", playback_page, head, "text/html; charset=utf-8");
             return;
@@ -263,6 +326,8 @@ void serve(int client, const fs::path& root)
             if (count <= 0 || !send_all(client, string(buffer.data(), static_cast<size_t>(count)))) return;
             offset += static_cast<uint64_t>(count);
         }
+    } catch (const RecorderConflict& error) {
+        reply(client, 409, "Conflict", "{\"error\":" + json_string(error.what()) + "}", head);
     } catch (const exception& error) {
         reply(client, 400, "Bad Request", "{\"error\":" + json_string(error.what()) + "}", head);
     }
@@ -276,9 +341,9 @@ class Workers {
     bool stopping_ = false;
     vector<thread> threads_;
 public:
-    explicit Workers(const fs::path& root)
+    Workers(const fs::path& root, RecorderController& recorder)
     {
-        for (int i = 0; i < 4; ++i) threads_.emplace_back([this, root] {
+        for (int i = 0; i < 4; ++i) threads_.emplace_back([this, root, &recorder] {
             while (true) {
                 int fd;
                 {
@@ -288,7 +353,7 @@ public:
                     fd = queue_.front(); queue_.pop_front();
                 }
                 Descriptor client(fd);
-                serve(client.value, root);
+                serve(client.value, root, recorder);
             }
         });
     }
@@ -313,16 +378,26 @@ public:
 
 int main(int argc, char* argv[])
 {
-    if (argc < 2 || argc > 4) {
-        cerr << "Usage: video_serve <recording_root> [port=8080] [bind=127.0.0.1]\n";
+    if (argc < 2) {
+        cerr << "Usage: video_serve <recording_root> [port=8080] [bind=127.0.0.1] [--source URL]\n";
         return 1;
     }
     try {
         const fs::path root = fs::canonical(argv[1]);
         if (!fs::is_directory(root)) throw runtime_error("Recording root must be a directory");
-        const uint64_t port = argc >= 3 ? integer(argv[2]) : 8080;
+        vector<string> positional;
+        string source;
+        for (int i = 2; i < argc; ++i) {
+            if (string(argv[i]) == "--source") {
+                if (++i >= argc || !source.empty()) throw runtime_error("Missing or duplicate source URL");
+                source = argv[i];
+                if (source.empty()) throw runtime_error("Empty source URL");
+            } else positional.push_back(argv[i]);
+        }
+        if (positional.size() > 2) throw runtime_error("Too many server arguments");
+        const uint64_t port = positional.empty() ? 8080 : integer(positional[0]);
         if (port > 65535) throw runtime_error("Invalid port");
-        const string bind_address = argc >= 4 ? argv[3] : "127.0.0.1";
+        const string bind_address = positional.size() >= 2 ? positional[1] : "127.0.0.1";
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(static_cast<uint16_t>(port));
@@ -337,7 +412,9 @@ int main(int argc, char* argv[])
         if (getsockname(listener.value, reinterpret_cast<sockaddr*>(&address), &length) < 0) throw runtime_error("Cannot inspect listener");
         signal(SIGINT, request_stop);
         signal(SIGTERM, request_stop);
-        Workers workers(root);
+        const fs::path binary = fs::canonical("/proc/self/exe").parent_path() / "video_segment";
+        RecorderController recorder(root, binary, source);
+        Workers workers(root, recorder);
         cout << "Playback server: http://" << bind_address << ':' << ntohs(address.sin_port) << "/\n" << flush;
         while (!stop_requested) {
             pollfd event{listener.value, POLLIN, 0};

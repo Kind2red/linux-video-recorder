@@ -149,6 +149,7 @@ void record_connection(const string& url, const fs::path& directory, double tota
             chrono::duration_cast<ReadControl::Clock::duration>(chrono::duration<double>(total));
     }
     bool stopped = false;
+    bool reported_recording = false;
     while (true) {
         begin_read(control, read_timeout);
         if (ReadControl::interrupt(&control)) {
@@ -189,8 +190,13 @@ void record_connection(const string& url, const fs::path& directory, double tota
                 segment = make_unique<SegmentFile>(input.get(), video, directory / name.str(), start_us, started, index);
             }
         }
-        if (segment) segment->write(input.get(), packet.get());
-        else av_packet_unref(packet.get());
+        if (segment) {
+            segment->write(input.get(), packet.get());
+            if (!reported_recording) {
+                cout << "RecorderState: recording" << endl;
+                reported_recording = true;
+            }
+        } else av_packet_unref(packet.get());
     }
     if (input->pb && !stopped) check_input(input->pb->error, "Read segment input");
     if (segment) { segment->finish(); ++saved; }
@@ -246,6 +252,7 @@ int main(int argc, char* argv[])
         }
         size_t saved = 0;
         unsigned retries = 0;
+        cout << "RecorderState: starting" << endl;
         while (true) {
             try {
                 record_connection(url, directory, total, interval, max_retries > 0,
@@ -257,6 +264,7 @@ int main(int argc, char* argv[])
                 if (retries >= max_retries)
                     throw runtime_error("Input failed; retry budget exhausted: " + string(error.what()));
                 ++retries;
+                cout << "RecorderState: reconnecting" << endl;
                 cerr << "Input disconnected: " << error.what() << "\nRetry " << retries << '/' << max_retries
                      << " after " << delay << " seconds; completed recordings kept, unfinished segment discarded.\n" << flush;
                 const auto wake = ReadControl::Clock::now() +

@@ -234,7 +234,7 @@ Windows浏览器使用`http://<上面查到的WSL-IP>:8080/`，例如本次验�
 
 ### 实现与验证
 
-`src/video_serve.cpp`负责Linux socket、请求解析、目录查询及分块发送；`src/playback_page.hpp`提供简单页面。固定4个工作线程、最多32个排队连接，读写设有超时；Ctrl+C停止服务。仅实现此项目需要的GET/HEAD和单区间Range，不是通用HTTP服务器。
+`src/video_serve.cpp`负责Linux socket、请求解析、目录查询及分块发送；`src/playback_page.hpp`提供简单页面。固定4个工作线程、最多32个排队连接，读写设有超时；Ctrl+C停止服务。实现本项目需要的GET/HEAD、受限的录像控制POST和单区间Range，不是通用HTTP服务器。
 
 ```bash
 python3 tests/test_playback.py
@@ -331,3 +331,50 @@ python3 tests/test_segments.py
 测试主动制造EOF、HTTP503和无响应输入，确认重连恢复、完整段/索引/编号保留、每段解码、次数上限、等待中SIGINT以及写盘故障不重试。使用本机HTTP模拟源完成，真实RTSP摄像头的故障恢复仍待设备联调。
 
 手动体验：录制期间停止输入服务，再在重试耗尽前重新启动同一地址的服务；终端应先显示Retry，之后继续Saved。输出目录需使用新名字。该功能实现位于`src/video_segment.cpp`的`record_connection`及外层重试循环。
+
+
+## 网页开始停止录像与状态
+
+启动Windows摄像头输入服务并保持运行；在 **自己的WSL终端** 启动下面的服务，方便以后用Ctrl+C停止：
+
+```bash
+cd /home/asus/Projects/video-recorder
+./build/video_serve samples 8080 0.0.0.0 --source http://172.31.224.1:18002/camera.ts
+```
+
+输入URL使用摄像头服务打印的实际地址。Windows浏览器打开`http://<WSL-IP>:8080/`，WSL-IP通过`hostname -I`查看。端口8080已被旧回放服务占用时，应先在旧服务终端Ctrl+C停止；也可换用8081并同时更换浏览器地址。
+
+页面新增总时长、分段时长、重试次数，以及“开始录像”“停止录像”。每秒查询状态；录像过程中自动禁用重复开始，停止后自动刷新列表。每次开始创建新的`web-时间-编号`目录，不要求手动输入目录。第一次点击开始之前不会自动采集。
+
+### 状态含义
+
+- 未开始（idle）：尚未通过本服务启动录像。
+- 正在连接视频源（starting）：录像进程已启动，正在连接和探测。
+- 录像中（recording）：已经收到首个可写入视频段的数据。
+- 断线，正在重连（reconnecting）：输入失败，正在等待或尝试重连。
+- 正在停止并保存（stopping）：已发送SIGINT，等待录像程序收尾。
+- 已停止（stopped）：录像进程正常退出，可以再次开始。
+- 录像异常退出（error）：进程非零退出，页面显示退出码；检查输入服务、磁盘及目录。
+
+源地址在启动服务时通过`--source`固定配置，不从网页接受任意程序或命令。未配置`--source`时仍可回放，但开始按钮禁用。控制仅针对本服务启动的一个录像进程，不会控制其他终端手动运行的录像，也不会自动启动/停止Windows摄像头输入服务。摄像头输入只允许一个采集客户端，所以不要同时用终端和网页录制同一输入。
+
+### 实现
+
+`src/recorder_controller.hpp`负责posix_spawn启动同目录的video_segment、状态管道、互斥保护、SIGINT停止和waitpid回收。没有调用shell执行网页参数。video_segment通过RecorderState行报告真实的连接/录制/重连状态；监视线程持续读取管道，避免子进程输出堵塞。服务退出时会停止自己的录像进程并等待，异常卡住超过5秒才强制终止，强制终止不保证当前临时段可保留。
+
+HTTP接口：
+
+- `GET /api/recorder/status`：enabled、active、state、directory和exit_code。
+- `POST /api/recorder/start`：form-urlencoded参数total_seconds、segment_seconds、retries，默认60、5、5；返回202，重复开始返回409。
+- `POST /api/recorder/stop`：空请求体，停止是幂等操作；返回200代表已接受停止请求，需继续查询状态确认收尾完成。
+
+控制POST要求`X-Recorder-Control: 1`；浏览器Origin如存在须与Host匹配。禁止跨站表单误触发；服务仍无用户登录认证，仅用于本机开发环境，不是公网控制平台。
+
+### 验证
+
+```bash
+python3 tests/test_playback.py
+python3 tests/test_recorder_control.py
+```
+
+覆盖四个并发开始请求仅一个成功、输入参数和请求来源校验、正常录像、重连恢复、停止收尾、重复停止、再次开始和新目录、总时长自动停止、异常状态、服务退出后无遗留录像进程。原回放、Range、默认只回放服务的行为通过回归验证。另用Windows Edge真实点击开始和停止，确认按钮状态、完成后列表刷新、新生成录像可播放；该浏览器验证使用模拟画面，不开启真实摄像头。

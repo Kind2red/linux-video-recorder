@@ -36,3 +36,6 @@ find_package(Threads REQUIRED)
 add_executable(video_serve src/video_serve.cpp)
 target_link_libraries(video_serve PRIVATE PkgConfig::FFMPEG Threads::Threads)
 target_compile_options(video_serve PRIVATE -Wall -Wextra -Wpedantic)
+
+# Web control launches the sibling recorder executable.
+add_dependencies(video_serve video_segment)
