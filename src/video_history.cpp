@@ -1,4 +1,4 @@
-#include "recording_index.hpp"
+#include "recording_deletions.hpp"
 #include <algorithm>
 
 int main(int argc, char* argv[])
@@ -28,7 +28,7 @@ int main(int argc, char* argv[])
         for (const auto& file : fs::recursive_directory_iterator(root)) {
             if (file.path().filename() != "index.tsv" || !file.is_regular_file()) continue;
             ++indexes;
-            for (const auto& row : read_index(file.path())) {
+            for (const auto& row : visible_recordings(file.path())) {
                 if ((!from.empty() && row.started_utc < from) || (!to.empty() && row.started_utc > to)) continue;
                 matches.push_back({row, file.path().parent_path() / row.file});
             }

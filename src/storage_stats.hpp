@@ -46,8 +46,9 @@ inline StorageStats storage_stats(const std::filesystem::path& root)
         else if (S_ISREG(info.st_mode) && info.st_size >= 0 && info.st_blocks >= 0) {
             const std::string name = path.filename().string();
             const size_t part = name.rfind(".part-");
-            const bool video = video_name(name);
-            const bool temporary = part != std::string::npos && video_name(name.substr(0, part));
+            const bool metadata = path.parent_path().filename() == ".recording-deletions";
+            const bool video = !metadata && video_name(name);
+            const bool temporary = !metadata && part != std::string::npos && video_name(name.substr(0, part));
             auto entry = files.emplace(std::make_pair(static_cast<uintmax_t>(info.st_dev), static_cast<uintmax_t>(info.st_ino)),
                                       File{static_cast<uintmax_t>(info.st_size), static_cast<uintmax_t>(info.st_blocks) * 512,
                                            video, temporary});

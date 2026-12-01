@@ -2,6 +2,8 @@
 #include "playback_page.hpp"
 #include "recorder_controller.hpp"
 #include "storage_stats.hpp"
+#include "recording_deletions.hpp"
+#include <sys/file.h>
 #include <algorithm>
 #include <cstring>
 #include <cctype>
@@ -95,18 +97,29 @@ bool contained(const fs::path& root, const fs::path& path)
     return true;
 }
 
-struct Movie { RecordingEntry entry; fs::path path; string relative; bool available; };
+string file_version(const struct stat& info)
+{
+    return to_string(info.st_dev) + ':' + to_string(info.st_ino) + ':' + to_string(info.st_size) + ':' +
+        to_string(info.st_ctim.tv_sec) + ':' + to_string(info.st_ctim.tv_nsec);
+}
+struct Movie { RecordingEntry entry; fs::path path; string relative; bool available; string version; bool deletable; uintmax_t bytes; };
 vector<Movie> catalog(const fs::path& root)
 {
     vector<Movie> movies;
     for (const auto& file : fs::recursive_directory_iterator(root)) {
         if (file.path().filename() != "index.tsv" || !file.is_regular_file()) continue;
         if (!contained(root, fs::canonical(file.path()))) continue;
-        for (const auto& row : read_index(file.path())) {
+        for (const auto& row : visible_recordings(file.path())) {
             const fs::path path = fs::weakly_canonical(file.path().parent_path() / row.file);
             // 不把目录外的符号链接目标发布为可下载文件。
             if (!contained(root, path) || path.extension() != ".mp4") continue;
-            movies.push_back({row, path, path.lexically_relative(root).generic_string(), fs::is_regular_file(path)});
+            const fs::path original = file.path().parent_path() / row.file;
+            struct stat info{};
+            const bool exists = lstat(original.c_str(), &info) == 0;
+            const bool deletable = (!exists && errno == ENOENT) || (exists && S_ISREG(info.st_mode) && original == path);
+            movies.push_back({row, path, path.lexically_relative(root).generic_string(), fs::is_regular_file(path),
+                              exists && S_ISREG(info.st_mode) ? file_version(info) : "missing", deletable,
+                              exists && S_ISREG(info.st_mode) ? static_cast<uintmax_t>(info.st_size) : row.bytes});
         }
     }
     sort(movies.begin(), movies.end(), [](const Movie& a, const Movie& b) {
@@ -134,6 +147,72 @@ uint64_t integer(const string& value)
     if (value.empty() || value.find_first_not_of("0123456789") != string::npos)
         throw runtime_error("Invalid integer");
     return stoull(value);
+}
+
+// 删除仅面向已索引的MP4。真实文件在unlinkat时删除，原始索引保留审计记录。
+// 独立删除标记避免录像子进程下次重写index.tsv时把已删除记录重新显示出来。
+string delete_recording(const fs::path& root, const string& relative, const string& expected)
+{
+    const fs::path requested(relative);
+    if (relative.empty() || requested.is_absolute() || requested.extension() != ".mp4")
+        throw runtime_error("Only indexed relative MP4 paths may be deleted");
+    vector<string> parts;
+    for (const auto& part : requested) {
+        const string name = part.string();
+        if (name.empty() || name == "." || name == ".." || name == deletion_directory)
+            throw runtime_error("Invalid recording path");
+        parts.push_back(name);
+    }
+    Descriptor lock_file(open((root / ".recording-delete.lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (lock_file.value < 0 || flock(lock_file.value, LOCK_EX) < 0) throw runtime_error("Cannot lock recording deletion");
+    Descriptor directory(open(root.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (directory.value < 0) throw runtime_error("Cannot open recording root");
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const int next = openat(directory.value, parts[i].c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) throw runtime_error("Recording parent directory missing or unsafe");
+        close(directory.value); directory.value = next;
+    }
+    const string name = parts.back();
+    Descriptor index_file(openat(directory.value, "index.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat index_info{};
+    if (index_file.value < 0 || fstat(index_file.value, &index_info) < 0 || !S_ISREG(index_info.st_mode))
+        throw runtime_error("Recording index is missing or unsafe");
+    const auto rows = read_index(fs::path("/proc/self/fd") / to_string(index_file.value));
+    if (none_of(rows.begin(), rows.end(), [&](const RecordingEntry& row) { return row.file == name; }))
+        throw runtime_error("File is not a completed indexed recording");
+    struct stat info{};
+    const bool exists = fstatat(directory.value, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0;
+    if (!exists && errno != ENOENT) throw runtime_error("Cannot inspect recording");
+    if (exists && (!S_ISREG(info.st_mode) || file_version(info) != expected))
+        throw RecorderConflict("Recording changed since listing; refresh before deleting");
+    if (mkdirat(directory.value, deletion_directory, 0700) < 0 && errno != EEXIST)
+        throw runtime_error("Cannot prepare deletion record");
+    Descriptor markers(openat(directory.value, deletion_directory, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (markers.value < 0) throw runtime_error("Deletion record directory is unsafe");
+    struct stat marker_info{};
+    const bool marked = fstatat(markers.value, name.c_str(), &marker_info, AT_SYMLINK_NOFOLLOW) == 0;
+    if (marked && (!S_ISREG(marker_info.st_mode) || marker_info.st_size > 1))
+        throw RecorderConflict("Invalid deletion marker; inspect it manually");
+    if (marked && marker_info.st_size == 1) {
+        Descriptor previous(openat(markers.value, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        char state = 0;
+        if (previous.value < 0 || pread(previous.value, &state, 1, 0) != 1 || state != 'D')
+            throw RecorderConflict("Invalid deletion marker; inspect it manually");
+        if (exists) throw RecorderConflict("Deleted recording path was reused; inspect it manually");
+        return "{\"deleted\":true,\"already_deleted\":true}";
+    }
+    // 空标记先验证可写；unlink成功后才写D提交。意外中断不会把仍存在的视频隐藏。
+    Descriptor marker(openat(markers.value, name.c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC |
+                             (marked ? 0 : O_EXCL), 0600));
+    if (marker.value < 0) throw runtime_error("Cannot create deletion record");
+    if (exists && unlinkat(directory.value, name.c_str(), 0) < 0) {
+        const int error = errno;
+        if (!marked) unlinkat(markers.value, name.c_str(), 0);
+        throw runtime_error(string("Cannot delete video: ") + strerror(error));
+    }
+    if (pwrite(marker.value, "D", 1, 0) != 1)
+        throw runtime_error("Video removed but deletion record could not be committed; refresh and remove its missing record");
+    return "{\"deleted\":true,\"already_deleted\":false}";
 }
 
 void serve(int client, const fs::path& root, RecorderController& recorder)
@@ -188,7 +267,7 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
         if (route == "/api/recorder/status" && (method == "GET" || head)) {
             reply(client, 200, "OK", recorder_json(), head); return;
         }
-        if (route == "/api/recorder/start" || route == "/api/recorder/stop") {
+        if (route == "/api/recorder/start" || route == "/api/recorder/stop" || route == "/api/recordings/delete") {
             if (method != "POST") {
                 reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: POST\r\n"); return;
             }
@@ -209,6 +288,26 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
                 body.append(buffer.data(), static_cast<size_t>(count));
             }
             if (body.size() != length) throw runtime_error("Unexpected control body bytes");
+            if (route == "/api/recordings/delete") {
+                if (fields["content-type"] != "application/x-www-form-urlencoded")
+                    throw runtime_error("Delete request requires form-urlencoded body");
+                map<string, string> parameters;
+                istringstream pairs(body);
+                string pair;
+                while (getline(pairs, pair, '&')) {
+                    const size_t equal = pair.find('=');
+                    if (equal == string::npos) throw runtime_error("Invalid delete parameters");
+                    string key = pair.substr(0, equal), value = pair.substr(equal + 1);
+                    replace(value.begin(), value.end(), '+', ' ');
+                    value = url_decode(value);
+                    if ((key != "file" && key != "version") || !parameters.emplace(key, value).second)
+                        throw runtime_error("Unknown or duplicate delete parameter");
+                }
+                if (!parameters.count("file") || !parameters.count("version"))
+                    throw runtime_error("Missing file or version");
+                reply(client, 200, "OK", delete_recording(root, parameters["file"], parameters["version"]), false);
+                return;
+            }
             if (route == "/api/recorder/stop") {
                 if (!body.empty()) throw runtime_error("Stop request must have an empty body");
                 recorder.stop(); reply(client, 200, "OK", recorder_json(), false); return;
@@ -283,9 +382,11 @@ void serve(int client, const fs::path& root, RecorderController& recorder)
                     (filters.count("to") && row.started_utc > filters["to"])) continue;
                 if (json.size() > 1) json += ',';
                 json += "{\"file\":" + json_string(row.file) + ",\"started_utc\":" + json_string(row.started_utc) +
-                    ",\"duration_us\":" + to_string(row.duration_us) + ",\"bytes\":" + to_string(row.bytes) +
+                    ",\"duration_us\":" + to_string(row.duration_us) + ",\"bytes\":" + to_string(movie.bytes) +
                     ",\"available\":" + (movie.available ? "true" : "false") +
-                    ",\"url\":" + json_string("/media/" + url_encode(movie.relative)) + "}";
+                    ",\"url\":" + json_string("/media/" + url_encode(movie.relative)) +
+                    ",\"version\":" + json_string(movie.version) + ",\"deletable\":" +
+                    (movie.deletable ? "true" : "false") + "}";
             }
             reply(client, 200, "OK", json + ']', head);
             return;
