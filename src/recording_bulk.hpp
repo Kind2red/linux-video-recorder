@@ -184,23 +184,41 @@ inline shared_ptr<ZipArchive> make_zip(const vector<BulkSelection>& selected, co
 }
 
 class DownloadStore {
-    struct Ticket { shared_ptr<ZipArchive> archive; chrono::steady_clock::time_point expires; };
+    using Clock = chrono::steady_clock;
+    struct Ticket { shared_ptr<ZipArchive> archive; Clock::time_point expires, accessed; bool used = false; };
     mutex mutex_;
     map<string, Ticket> tickets_;
+    vector<weak_ptr<ZipArchive>> live_; // 过期但仍被下载连接使用的包也计入容量。
     size_t building_ = 0;
+    chrono::seconds lifetime_;
+    function<Clock::time_point()> now_;
     void prune_locked()
     {
+        const auto now = now_();
         for (auto item = tickets_.begin(); item != tickets_.end(); )
-            if (item->second.expires <= chrono::steady_clock::now()) item = tickets_.erase(item);
+            if (item->second.expires <= now) item = tickets_.erase(item);
             else ++item;
+        live_.erase(remove_if(live_.begin(), live_.end(), [](const auto& item) { return item.expired(); }), live_.end());
     }
 public:
+    // 时钟可在测试中替换，不必等待15分钟；生产固定使用单调时钟。
+    explicit DownloadStore(chrono::seconds lifetime = chrono::minutes(15),
+                           function<Clock::time_point()> now = [] { return Clock::now(); })
+        : lifetime_(lifetime), now_(move(now)) {}
     void prune() { lock_guard<mutex> lock(mutex_); prune_locked(); }
     pair<string, uint64_t> prepare(const vector<BulkSelection>& selected, const fs::path& root)
     {
         {
             lock_guard<mutex> lock(mutex_); prune_locked();
-            if (tickets_.size() + building_ >= 2) throw RecorderConflict("Two download batches are already pending; try again later");
+            if (live_.size() + building_ >= 2) {
+                // 新批次可替换最久未访问的已使用缓存；绝不移除正在发送的包。
+                auto oldest = tickets_.end();
+                for (auto item = tickets_.begin(); item != tickets_.end(); ++item)
+                    if (item->second.used && item->second.archive.use_count() == 1 &&
+                        (oldest == tickets_.end() || item->second.accessed < oldest->second.accessed)) oldest = item;
+                if (oldest != tickets_.end()) { tickets_.erase(oldest); prune_locked(); }
+            }
+            if (live_.size() + building_ >= 2) throw RecorderConflict("Two download batches are pending or active; try again later");
             ++building_;
         }
         try {
@@ -217,19 +235,21 @@ public:
             for (unsigned char byte : random) { token += "0123456789abcdef"[byte >> 4]; token += "0123456789abcdef"[byte & 15]; }
             auto result = make_pair("/api/downloads/" + token, archive->size);
             lock_guard<mutex> lock(mutex_);
-            tickets_.emplace(token, Ticket{archive, chrono::steady_clock::now() + chrono::seconds(60)});
+            live_.push_back(archive);
+            const auto now = now_();
+            tickets_.emplace(token, Ticket{archive, now + lifetime_, now, false});
             --building_;
             return result;
         } catch (...) { lock_guard<mutex> lock(mutex_); --building_; throw; }
     }
-    shared_ptr<ZipArchive> take(const string& token)
+    shared_ptr<ZipArchive> get(const string& token, bool used = true)
     {
         lock_guard<mutex> lock(mutex_); prune_locked();
         const auto item = tickets_.find(token);
         if (item == tickets_.end()) return {};
-        auto archive = item->second.archive;
-        tickets_.erase(item); // 一次性下载，连接结束即可释放匿名临时文件。
-        return archive;
+        item->second.used = item->second.used || used;
+        item->second.accessed = now_();
+        return item->second.archive; // 请求共享只读文件，pread保证并发分段不互相改变偏移。
     }
 };
 

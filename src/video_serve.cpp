@@ -403,16 +403,46 @@ void serve(int client, const fs::path& root, RecorderController& recorder, Stora
             reply(client, 405, "Method Not Allowed", "{}", false, "application/json", "Allow: GET, HEAD\r\n"); return;
         }
         if (route.rfind("/api/downloads/", 0) == 0) {
-            if (head) { reply(client, 405, "Method Not Allowed", "{}", true, "application/json", "Allow: GET\r\n"); return; }
-            const auto archive = downloads.take(route.substr(15));
-            if (!archive) { reply(client, 404, "Not Found", "{}", false); return; }
-            if (!send_all(client, headers(200, "OK", "application/zip", archive->size,
-                          "Content-Disposition: attachment; filename=\"recordings.zip\"\r\n"))) return;
+            const string token = route.substr(15);
+            const auto archive = downloads.get(token, !head);
+            if (!archive) { reply(client, 404, "Not Found", "{}", head); return; }
+            const string etag = "\"" + token + "\"";
+            uint64_t begin = 0, end = archive->size - 1;
+            // HEAD只查询完整文件信息。If-Range不匹配则发送完整200，不拼接不同版本。
+            const bool partial = !head && fields.count("range") &&
+                (!fields.count("if-range") || fields["if-range"] == etag);
+            if (partial) {
+                try {
+                    const string& range = fields.at("range");
+                    if (range.rfind("bytes=", 0) != 0 || range.find(',') != string::npos)
+                        throw runtime_error("Unsupported range");
+                    const string bytes = range.substr(6);
+                    const size_t dash = bytes.find('-');
+                    if (dash == string::npos) throw runtime_error("Invalid range");
+                    if (dash == 0) {
+                        const uint64_t suffix = integer(bytes.substr(1));
+                        if (!suffix) throw runtime_error("Invalid suffix");
+                        begin = suffix >= archive->size ? 0 : archive->size - suffix;
+                    } else {
+                        begin = integer(bytes.substr(0, dash));
+                        if (dash + 1 < bytes.size()) end = min(integer(bytes.substr(dash + 1)), end);
+                        if (begin > end) throw runtime_error("Unsatisfiable range");
+                    }
+                } catch (const exception&) {
+                    reply(client, 416, "Range Not Satisfiable", "{}", head, "application/json",
+                          "Content-Range: bytes */" + to_string(archive->size) + "\r\n");
+                    return;
+                }
+            }
+            string extra = "Content-Disposition: attachment; filename=\"recordings.zip\"\r\nAccept-Ranges: bytes\r\nETag: " + etag + "\r\n";
+            if (partial) extra += "Content-Range: bytes " + to_string(begin) + '-' + to_string(end) + '/' + to_string(archive->size) + "\r\n";
+            if (!send_all(client, headers(partial ? 206 : 200, partial ? "Partial Content" : "OK", "application/zip",
+                                          end - begin + 1, extra)) || head) return;
             array<char, 65536> data{};
-            uint64_t offset = 0;
-            while (offset < archive->size && !stop_requested) {
+            uint64_t offset = begin;
+            while (offset <= end && !stop_requested) {
                 const ssize_t count = pread(fileno(archive->file), data.data(),
-                    min<uint64_t>(data.size(), archive->size - offset), static_cast<off_t>(offset));
+                    min<uint64_t>(data.size(), end - offset + 1), static_cast<off_t>(offset));
                 if (count < 0 && errno == EINTR) continue;
                 if (count <= 0 || !send_all(client, string(data.data(), static_cast<size_t>(count)))) return;
                 offset += static_cast<uint64_t>(count);

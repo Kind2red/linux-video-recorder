@@ -1,4 +1,6 @@
 """仅对临时生成的文件测试批量删除、ZIP字节/CRC和边界，不使用samples。"""
+import concurrent.futures
+import socket
 import http.client
 import io
 import json
@@ -29,11 +31,12 @@ def main():
         try:
             assert select.select([proc.stdout], [], [], 5)[0]
             port = int(proc.stdout.readline().split(":")[-1].split("/")[0])
-            def request(path, method="GET", body=None, protected=True, origin=None):
+            def request(path, method="GET", body=None, protected=True, origin=None, extra=None):
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 headers = {"Content-Type": "application/x-www-form-urlencoded"}
                 if protected: headers["X-Recorder-Control"] = "1"
                 if origin: headers["Origin"] = origin
+                if extra: headers.update(extra)
                 try:
                     connection.request(method, path, body, headers)
                     response = connection.getresponse()
@@ -65,7 +68,14 @@ def main():
             (fifo_folder / "pipe.mp4").unlink(); (fifo_folder / "index.tsv").unlink(); fifo_folder.rmdir()
             print("PASS preflight rejects stale/unsafe/duplicate/empty/nonregular selections without deleting any file")
 
-            # 两份待下载包的容量限制，以及一次性下载令牌。
+            # 单调时钟注入验证过期回收、活跃连接生存期及磁盘缓存名额。
+            import shlex
+            flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "libavformat", "libavcodec", "libavutil"], text=True))
+            cache_test = root / "test-download-store"
+            subprocess.run(["g++", "-std=c++17", "-pthread", str(ROOT / "tests/test_download_store.cpp"), "-o", str(cache_test), *flags], check=True)
+            subprocess.run([str(cache_test), str(root)], check=True)
+
+            # 两份缓存限制，HEAD不消耗，重复请求与下载器并发Range。
             tickets = []
             for _ in range(2):
                 code, _, data = post("download", selected)
@@ -73,7 +83,9 @@ def main():
                 tickets.append(json.loads(data))
             assert post("download", selected)[0] == 409
             for ticket in tickets:
-                assert request(ticket["url"], "HEAD")[0] == 405
+                code, head_headers, head_body = request(ticket["url"], "HEAD")
+                assert code == 200 and head_body == b"" and int(head_headers["Content-Length"]) == ticket["bytes"]
+                assert head_headers["Accept-Ranges"] == "bytes"
                 code, headers, data = request(ticket["url"])
                 assert code == 200 and headers["Content-Type"] == "application/zip"
                 assert "attachment" in headers["Content-Disposition"]
@@ -82,9 +94,37 @@ def main():
                     assert archive.testzip() is None
                     assert set(archive.namelist()) == set(originals)
                     for path, content in originals.items(): assert archive.read(path) == content
-                assert request(ticket["url"])[0] == 404
+                assert request(ticket["url"])[2] == data
+                # 先被浏览器读取，IDM再查询并用多个连接拼回同一ZIP。
+                assert request(ticket["url"], "HEAD")[0] == 200
+                def piece(bounds):
+                    begin, end = bounds
+                    code, fields, content = request(ticket["url"], extra={"Range":f"bytes={begin}-{end}", "If-Range":headers["ETag"]})
+                    assert code == 206 and fields["Content-Range"] == f"bytes {begin}-{end}/{len(data)}"
+                    assert int(fields["Content-Length"]) == end-begin+1
+                    return content
+                step = len(data)//4
+                bounds = [(i*step, (i+1)*step-1 if i<3 else len(data)-1) for i in range(4)]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    assert b"".join(pool.map(piece,bounds)) == data
+                assert request(ticket["url"], extra={"Range":"bytes=-37"})[2] == data[-37:]
+                assert request(ticket["url"], extra={"Range":"bytes=21-"})[2] == data[21:]
+                assert request(ticket["url"], extra={"Range":"bytes=0-0"})[2] == data[:1]
+                for invalid in [f"bytes={len(data)}-", "bytes=9-1", "bytes=-0", "bytes=0-1,3-4", "bytes=a-b", "bytes=9999999999999999999999999999-"]:
+                    code, fields, _ = request(ticket["url"], extra={"Range":invalid})
+                    assert code == 416 and fields["Content-Range"] == f"bytes */{len(data)}"
+                assert request(ticket["url"], extra={"Range":"bytes=0-1","If-Range":'"different"'})[2] == data
+                with socket.create_connection(("127.0.0.1",port)) as connection:
+                    connection.sendall((f"GET {ticket['url']} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-\r\n\r\n").encode())
+                    connection.recv(512) # 中断一次下载，不消费令牌。
+                assert request(ticket["url"])[2] == data
             assert all((root / path).read_bytes() == content for path, content in originals.items())
-            print("PASS ZIP CRC/content, Unicode names, same basenames in separate directories, ticket limits and one-time download")
+            # 新批次仅淘汰已访问且无活跃连接的旧缓存，不会永久卡住用户。
+            code, _, new_ticket = post("download", selected)
+            assert code == 200
+            assert sum(request(ticket["url"],"HEAD")[0] == 404 for ticket in tickets) == 1
+            assert request(json.loads(new_ticket)["url"])[0] == 200
+            print("PASS ZIP CRC/content, repeated GET/HEAD, parallel Range, resume/abort, ETag, 416 and cache limits/eviction")
 
             # 大小上限在读取稀疏文件之前检查，不实际写入或读取1GiB数据。
             big = root / "large"; big.mkdir()

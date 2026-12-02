@@ -201,7 +201,7 @@ async function batchOperation(action){
     const data=await response.json();if(!response.ok)throw Error(data.error||'批量操作失败');
     if(action==='download'){
       const link=document.createElement('a');link.href=data.url;link.download=data.filename;document.body.append(link);link.click();link.remove();
-      feedback.textContent='已开始下载：'+items.length+' 段录像，ZIP大小 '+formatBytes(data.bytes)+'。';
+      feedback.textContent='已开始下载：'+items.length+' 段录像，ZIP大小 '+formatBytes(data.bytes)+'。支持下载器重复请求和分段续传；链接最长保留15分钟，准备新批次可能替换旧链接。';
     }else{
       const failed=data.results.filter(item=>!item.deleted),deleted=new Set(data.results.filter(item=>item.deleted).map(item=>item.file));
       for(const item of items)if(deleted.has(decodeURIComponent(item.url.slice(7)))){
