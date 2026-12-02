@@ -4,6 +4,8 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <fcntl.h>
+#include <sys/file.h>
 
 // UTC用于持久化，避免时区和夏令时改变后，同一段录像查到不同时间。
 inline string utc_now()
@@ -47,8 +49,20 @@ inline constexpr const char* index_header = "file\tstarted_utc\tduration_us\tbyt
 class RecordingIndex {
     fs::path path_;
     vector<RecordingEntry> entries_;
+    int session_lock_ = -1;
 public:
-    explicit RecordingIndex(const fs::path& directory) : path_(directory / "index.tsv") {}
+    explicit RecordingIndex(const fs::path& directory) : path_(directory / "index.tsv")
+    {
+        // 持有到整次录像结束。重命名必须取得独占锁，防止内存旧索引随后覆盖改名。
+        session_lock_ = open((directory / ".recording-session.lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (session_lock_ < 0 || flock(session_lock_, LOCK_SH | LOCK_NB) < 0) {
+            if (session_lock_ >= 0) close(session_lock_);
+            throw runtime_error("Cannot lock recording session");
+        }
+    }
+    ~RecordingIndex() { if (session_lock_ >= 0) close(session_lock_); }
+    RecordingIndex(const RecordingIndex&) = delete;
+    RecordingIndex& operator=(const RecordingIndex&) = delete;
     void add(const RecordingEntry& entry)
     {
         entries_.push_back(entry);

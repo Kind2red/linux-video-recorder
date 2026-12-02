@@ -8,7 +8,7 @@ video{background:#111;width:100%;max-height:480px;border-radius:10px}header,p{ma
 table{width:100%;border-collapse:collapse;background:white}th,td{text-align:left;padding:12px;border-bottom:1px solid #ddd}
 button,input{font:inherit;padding:8px;margin:4px}button{cursor:pointer}#message{color:#454f61}
 fieldset{border:1px solid #ccd4df;border-radius:10px;margin:20px 0;background:white;padding:16px}
-.delete-button{color:#a62222}td:nth-child(2){max-width:260px;overflow-wrap:anywhere}
+.delete-button{color:#a62222}td:nth-child(3){max-width:260px;overflow-wrap:anywhere}
 button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}fieldset input{width:90px}
 .storage{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:20px 0}
 .storage article{background:white;padding:16px;border:1px solid #ccd4df;border-radius:10px}
@@ -41,11 +41,11 @@ button:disabled{cursor:default;opacity:.5}#control-status{font-weight:bold}field
 <video id="player" controls preload="metadata"></video><p id="playing">请选择录像</p>
 <form id="filters"><label>开始时间 <input id="from" type="datetime-local" step="1"></label>
 <label>结束时间 <input id="to" type="datetime-local" step="1"></label><button>查询 / 刷新</button></form>
-<h2>录像管理</h2><p>删除会永久移除所选录像，无法撤销。正在写入的临时文件不列在这里。</p><p id="management-message" role="status"></p>
+<h2>录像管理</h2><p>序号按当前查询结果从1开始；重命名会修改实际文件及索引，不覆盖同名文件。</p><p>删除会永久移除所选录像，无法撤销。正在写入的临时文件不列在这里。</p><p id="management-message" role="status"></p>
 <div id="batch-toolbar"><label><input type="checkbox" id="select-all">全选当前列表</label>
 <button id="download-selected" disabled>打包下载所选</button><button id="delete-selected" class="delete-button" disabled>删除所选</button>
 <span id="selected-summary">已选 0 项</span></div><p>每批最多100项；打包下载最多1 GiB，保留原目录结构。</p>
-<p id="message" role="status"></p><table><thead><tr><th>选择</th><th>文件名</th><th>开始时间 UTC</th><th>时长</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="message" role="status"></p><table><thead><tr><th>选择</th><th>序号</th><th>文件名</th><th>开始时间 UTC</th><th>时长</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
 <script>
 const player=document.querySelector('#player'), message=document.querySelector('#message');
 let storageBusy=false,bulkBusy=false;
@@ -60,7 +60,7 @@ function updateSelection(){
   all.disabled=bulkBusy||!eligible.length;all.checked=!!eligible.length&&eligible.every(item=>selection.has(item.url));
   all.indeterminate=!all.checked&&eligible.some(item=>selection.has(item.url));
   for(const checkbox of document.querySelectorAll('.recording-select'))checkbox.disabled=bulkBusy||checkbox.dataset.selectable!=='true';
-  for(const button of document.querySelectorAll('.delete-button'))if(button.id!=='delete-selected')button.disabled=bulkBusy;
+  for(const button of document.querySelectorAll('.delete-button,.rename-button'))if(button.id!=='delete-selected')button.disabled=bulkBusy;
 }
 function formatBytes(bytes){
   const units=['B','KiB','MiB','GiB','TiB'];let unit=0;
@@ -110,6 +110,27 @@ async function refreshStorage(){
   finally{storageBusy=false;}
 }
 player.addEventListener('error',()=>{message.textContent='无法播放。浏览器可能不支持此录像的编码，可下载后用系统播放器打开。';});
+async function renameRecording(item){
+  if(bulkBusy)return;
+  let name=window.prompt('输入新文件名（保留.mp4后缀；同一批仍在录制时请先停止录像）',item.file);
+  if(name===null)return;name=name.trim();if(!name)return;
+  if(!name.endsWith('.mp4'))name+='.mp4';
+  if(name===item.file)return;
+  bulkBusy=true;updateSelection();const feedback=document.querySelector('#management-message');
+  try{
+    const response=await fetch('/api/recordings/rename',{method:'POST',headers:{'X-Recorder-Control':'1','Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({file:decodeURIComponent(item.url.slice(7)),version:item.version,name}).toString()});
+    const data=await response.json();if(!response.ok)throw Error(data.error||'重命名失败');
+    selection.delete(item.url);
+    if(player.currentSrc&&new URL(player.currentSrc).pathname===new URL(item.url,location.href).pathname){
+      const time=player.currentTime,paused=player.paused;player.src=data.url||item.url;
+      player.addEventListener('loadedmetadata',()=>{player.currentTime=Math.min(time,player.duration||0);if(!paused)player.play().catch(()=>{});},{once:true});
+      document.querySelector('#playing').textContent=data.file||item.file;
+    }
+    feedback.textContent='已重命名为：'+(data.file||item.file);
+  }catch(error){feedback.textContent='重命名失败：'+error.message;}
+  finally{bulkBusy=false;await refresh();}
+}
 async function refresh(){
   refreshPolicy();
   if(bulkBusy)return;
@@ -124,7 +145,7 @@ async function refresh(){
     const visible=new Map(data.map(item=>[item.url,item]));
     for(const [url,item] of selection){if(!visible.has(url)||visible.get(url).version!==item.version)selection.delete(url);else selection.set(url,visible.get(url));}
     const rows=document.querySelector('#rows');rows.replaceChildren();
-    for(const item of data){
+    for(const [position,item] of data.entries()){
       const row=document.createElement('tr');
       const choice=document.createElement('td'),checkbox=document.createElement('input');checkbox.type='checkbox';
       checkbox.className='recording-select';checkbox.dataset.selectable=String(item.deletable);
@@ -137,6 +158,7 @@ async function refresh(){
         updateSelection();
       };
       choice.append(checkbox);row.append(choice);
+      const number=document.createElement('td');number.textContent=position+1;number.className='recording-number';row.append(number);
       for(const value of [item.file,item.started_utc,(item.duration_us/1e6).toFixed(3)+' 秒',(item.bytes/1024).toFixed(1)+' KB']){
         const cell=document.createElement('td');cell.textContent=value;row.append(cell);
       }
@@ -146,6 +168,7 @@ async function refresh(){
         button.onclick=()=>{player.src=item.url;document.querySelector('#playing').textContent=item.file;player.play().catch(()=>{});};
         const link=document.createElement('a');link.href=item.url;link.download=item.file;link.textContent='下载';
         cell.append(button,link);
+        if(item.deletable){const rename=document.createElement('button');rename.textContent='重命名';rename.className='rename-button';rename.onclick=()=>renameRecording(item);cell.append(rename);}
       }else cell.textContent='文件已丢失';
       if(item.deletable){
         const remove=document.createElement('button');remove.className='delete-button';

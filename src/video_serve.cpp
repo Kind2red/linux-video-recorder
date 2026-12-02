@@ -218,6 +218,7 @@ string delete_recording(const fs::path& root, const string& relative, const stri
 }
 
 #include "recording_bulk.hpp"
+#include "recording_rename.hpp"
 #include "storage_guard.hpp"
 
 void serve(int client, const fs::path& root, RecorderController& recorder, StorageGuard& guard)
@@ -280,7 +281,7 @@ void serve(int client, const fs::path& root, RecorderController& recorder, Stora
             reply(client, 200, "OK", recorder_json(), head); return;
         }
         if (route == "/api/recorder/start" || route == "/api/recorder/stop" || route == "/api/recordings/delete" ||
-            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch" || route == "/api/storage/policy" || route == "/api/source" || route == "/api/source/test") {
+            route == "/api/recordings/delete-batch" || route == "/api/recordings/download-batch" || route == "/api/storage/policy" || route == "/api/source" || route == "/api/source/test" || route == "/api/recordings/rename") {
             if (method != "POST") {
                 reply(client, 405, "Method Not Allowed", "{}", head, "application/json", "Allow: POST\r\n"); return;
             }
@@ -314,6 +315,22 @@ void serve(int client, const fs::path& root, RecorderController& recorder, Stora
                     reply(client, 200, "OK", "{\"codec\":" + json_string(result.codec) + ",\"width\":" + to_string(result.width) +
                           ",\"height\":" + to_string(result.height) + "}", false);
                 }
+                return;
+            }
+            if (route == "/api/recordings/rename") {
+                if (fields["content-type"] != "application/x-www-form-urlencoded") throw runtime_error("Rename requires form-urlencoded body");
+                map<string, string> parameters;
+                istringstream pairs(body); string pair;
+                while (getline(pairs, pair, '&')) {
+                    const size_t equal = pair.find('=');
+                    if (equal == string::npos) throw runtime_error("Invalid rename parameters");
+                    const string key = pair.substr(0, equal);
+                    string value = pair.substr(equal + 1); replace(value.begin(), value.end(), '+', ' '); value = url_decode(value);
+                    if ((key != "file" && key != "version" && key != "name") || !parameters.emplace(key, value).second)
+                        throw runtime_error("Unknown or duplicate rename parameter");
+                }
+                if (parameters.size() != 3) throw runtime_error("Missing rename parameters");
+                reply(client, 200, "OK", rename_recording(root, {parameters["file"], parameters["version"]}, parameters["name"]), false);
                 return;
             }
             if (route == "/api/storage/policy") {
