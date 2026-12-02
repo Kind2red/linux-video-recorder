@@ -5,12 +5,17 @@ import subprocess
 import tempfile
 import time
 import signal
+import ssl
+import json
+import select
+import urllib.request
+import urllib.parse
 from pathlib import Path
 from test_remux import ffmpeg, run, assert_media_equal
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build/video_record"
 
-def main():
+def main(secure=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:
         folder = Path(tmp)
         media = folder / "input.mp4"
@@ -22,6 +27,10 @@ def main():
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args): pass
             def do_GET(self):
+                if self.path == "/missing":
+                    self.send_error(404); return
+                if self.path == "/redirect":
+                    self.send_response(302); self.send_header("Location", "/file"); self.end_headers(); return
                 if self.path == "/stall":
                     time.sleep(12)
                     return
@@ -35,13 +44,60 @@ def main():
                         if self.path != "/file": time.sleep(0.02)
                 except (BrokenPipeError, ConnectionResetError): pass
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if secure:
+            # 证书只在本次测试目录内使用，不修改系统信任库。
+            cert, key = folder / "certificate.pem", folder / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                            "-keyout", str(key), "-out", str(cert)],
+                           check=True, capture_output=True, timeout=15)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-        base = "http://127.0.0.1:" + str(server.server_port)
+        scheme = "https" if secure else "http"
+        base = scheme + "://127.0.0.1:" + str(server.server_port)
         try:
+            if secure:
+                # 独立验证确实是TLS服务，使用局部CA验证证书，不用未校验的Python客户端。
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                    urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
+                with opener.open(base + "/file", timeout=5) as response:
+                    assert response.read() == media.read_bytes()
+                print("PASS local TLS handshake with test-local CA; system trust store unchanged", flush=True)
             copied = folder / "http.mp4"
             run(BINARY, base + "/file", copied, 10)
             assert_media_equal(media, copied)
-            print("PASS HTTP input: packet contents preserved and decodable")
+            print("PASS", scheme.upper(), "input: packet contents preserved and decodable", flush=True)
+            redirected = folder / "redirect.mp4"
+            run(BINARY, base + "/redirect", redirected, 10)
+            assert_media_equal(media, redirected)
+            run(BINARY, base + "/missing", folder / "missing.mp4", 10, success=False)
+            assert not (folder / "missing.mp4").exists()
+            print("PASS same-scheme redirect and 404 cleanup", flush=True)
+
+            # 同时覆盖分段录像和网页探测接口；不连接用户正在运行的网页服务。
+            from test_segments import validate
+            segments = folder / "segments"
+            run(ROOT / "build/video_segment", base + "/file", segments, 10, 1)
+            validate(segments)
+            web = subprocess.Popen([str(ROOT / "build/video_serve"), str(folder), "0"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                assert select.select([web.stdout], [], [], 5)[0]
+                line = web.stdout.readline()
+                assert line
+                port = int(line.split(":")[-1].split("/")[0])
+                request = urllib.request.Request(f"http://127.0.0.1:{port}/api/source/test",
+                    data=urllib.parse.urlencode({"url": base + "/file"}).encode(),
+                    headers={"X-Recorder-Control": "1", "Content-Type": "application/x-www-form-urlencoded"})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(request, timeout=12) as response:
+                    metadata = json.load(response)
+                assert metadata == {"codec": "mpeg4", "width": 160, "height": 120}, metadata
+            finally:
+                web.send_signal(signal.SIGINT); web.wait(timeout=8)
+            print("PASS segment decode/timestamps/index/history and C++ web source probe", flush=True)
             for mode in ("duration", "signal"):
                 output = folder / (mode + ".ts")
                 start = time.monotonic()
