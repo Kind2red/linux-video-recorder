@@ -1,6 +1,6 @@
 # Linux C++网络视频录像与回放服务
 
-当前阶段：视频信息读取与本地媒体不转码保存。已新增网络输入、定时停止和信号停止；已支持独立的分段录像程序；尚未实现断线重连或回放服务。
+当前阶段：已实现网络分段录像、断线重连、历史索引与网页回放、录像控制、来源配置、批量管理及存储保护。HTTP输入和本机RTSP/TCP模拟源已完成联调；真实RTSP摄像头与HTTPS输入仍待验证。
 
 ## 当前功能
 
@@ -504,3 +504,39 @@ python3 tests/test_sources.py
 ```
 
 生成彩条测试通过：探测编码/分辨率、探测不保存、配置权限、实际录像解码、录像期间拒绝切换、重启恢复、命令行优先、失败保持原配置、无响应超时和并发互斥恢复。Windows Edge实际按钮测试通过，包含保存、探测、开始停止、来源锁定/解锁和刷新保留。原控制、容量保护及回放测试通过。所有测试使用隔离生成数据，未开启真实摄像头；真实RTSP/HTTPS设备仍待联调。
+
+## 无摄像头的RTSP测试源
+
+依赖官方[MediaMTX](https://github.com/bluenviron/mediamtx/releases/tag/v1.22.0) v1.22.0提供RTSP服务，FFmpeg生成320×240、25fps的H.264彩条，无音频。项目C++程序负责读取、分段、索引和重连，不用外部工具代替录像。当前安装脚本支持x86_64 Ubuntu/WSL，下载官方归档并核对固定SHA256；可执行文件位于被Git忽略的`.tools/mediamtx`，不安装系统服务。发布方式参考[MediaMTX FFmpeg说明](https://mediamtx.org/docs/publish/ffmpeg)。
+
+在WSL项目目录，首次安装一次：
+
+```bash
+python3 tools/install_rtsp_demo.py
+```
+
+如WSL下载GitHub较慢，可自行下载同版本`mediamtx_v1.22.0_linux_amd64.tar.gz`后传`--archive /path/to/archive.tar.gz`，同样检查SHA256。本机本次已安装，无需重复下载。
+
+终端一启动测试源，保持运行：
+
+```bash
+python3 tools/serve_rtsp_demo.py
+```
+
+默认仅监听127.0.0.1:8554，提供`rtsp://127.0.0.1:8554/demo`，不供其他电脑访问。用`--port 18554`可换端口；不抢占或停止已存在服务。终端二进行录像，每次使用新的输出目录：
+
+```bash
+./build/video_segment rtsp://127.0.0.1:8554/demo samples/rtsp-demo-01 60 5 --retries 20 --retry-delay 1 --read-timeout 3
+```
+
+也可以在网页来源中填写此RTSP地址，测试、保存后开始录像。WSL后台访问本机地址，不需要Windows摄像头桥接服务。RTSP地址不是浏览器网页播放器。
+
+在终端一输入`p`并回车暂停推流；观察录像端出现reconnecting/Retry。输入`r`并回车恢复，录像端应重新出现recording/Saved。`q`或Ctrl+C退出测试源并回收自己启动的两个子进程。总录像时间与重试预算不会因恢复而重新计时，暂停过久可能耗尽；重复实验请使用新目录。录像端Ctrl+C可提前正常收尾。
+
+验证命令：
+
+```bash
+python3 tests/test_rtsp.py
+```
+
+自动测试只使用临时生成数据，验证网页C++接口探测RTSP编码/分辨率、实际分段、断流重连、旧文件不变、SIGINT收尾、全部片段解码与时间戳、索引/历史一致、无遗留临时段。首次联调发现刚接入的首包可能没有PTS/DTS，现只在首段建立前跳过，仍等待有效关键帧，不伪造时间戳。建段后缺失或倒退的时间戳仍报错。详见BUG-007。此验证表示真实RTSP/TCP协议通路通过，不代表已经使用物理网络摄像头；UDP、摄像头鉴权、真实设备及HTTPS输入仍未验证。

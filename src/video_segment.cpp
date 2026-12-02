@@ -170,7 +170,13 @@ void record_connection(const string& url, const fs::path& directory, double tota
             throw runtime_error("Invalid packet stream index");
         if (stream == video) {
             const int64_t time = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
-            if (time == AV_NOPTS_VALUE) throw runtime_error("Video timestamps required");
+            if (time == AV_NOPTS_VALUE) {
+                // RTSP刚加入时可能先收到一个没有PTS/DTS的非关键帧。
+                // 首段尚未建立时丢弃它，仍等待带时间戳的关键帧，不猜测时间。
+                // 建段后缺失时间戳仍报错，避免隐藏中途损坏的输入。
+                if (!segment) { av_packet_unref(packet.get()); continue; }
+                throw runtime_error("Video timestamps required");
+            }
             const int64_t now_us = av_rescale_q(time, input->streams[video]->time_base, AV_TIME_BASE_Q);
             if (previous_video_us != AV_NOPTS_VALUE && now_us < previous_video_us)
                 throw runtime_error("Video timestamp moved backwards; discontinuities unsupported");
